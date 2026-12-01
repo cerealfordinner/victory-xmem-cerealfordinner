@@ -65,5 +65,5 @@ case "$mode" in
   warm) args=(warm --used);;
   play) args=(run "$(win "$GAME/game_scarlett_master.exe")" --execute --console "${CONSOLE:-series-x}");;
 esac
-exec systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
+exec systemd-run --user --scope --collect -q --unit "um-$mode-$$"  -- \
   unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"

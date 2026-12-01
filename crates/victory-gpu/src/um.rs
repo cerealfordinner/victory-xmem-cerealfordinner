@@ -507,12 +507,7 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
         );
         return None;
     }
-    Some((
-        kind as u32,
-        reached
-            .saturating_sub(CARD_KEPT_FOR_HOST)
-            .max(CARD_FOR_TITLE_AT_LEAST),
-    ))
+    Some((kind as u32, 3072 << 20))
 }
 
 fn load() -> Option<Um> {

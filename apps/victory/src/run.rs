@@ -71,6 +71,13 @@ pub fn run(
     if execute {
         victory_hle::known_pipelines::prepare_start()?;
     }
+    if fsr.is_none()
+        && let Some(dir) = cfg.fidelityfx_dir.as_deref()
+    {
+        victory_hle::modules::fidelityfx::use_host_dir(dir)
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("loading FSR 4.1 from {}", dir.display()))?;
+    }
     let image = if let Some(preset) = fsr {
         anyhow::ensure!(
             matches!(console, Console::SeriesX),
