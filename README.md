@@ -1,69 +1,34 @@
-# VIctory xmem
+# VIctory xmem-lite
 
-[VIctory](https://github.com/Marvisak/VIctory) on Linux with an AMD card.
-A patched RADV maps the title's memory straight into the GPU, the way the
-console shares it, so nothing is copied back and forth every frame.
+A lightweight fork of [lobomfz/VIctory-xmem](https://github.com/lobomfz/victory-xmem) optimized for 8 GB VRAM and 16 GB RAM Linux systems with AMD RDNA4 GPUs (tested on an RX 9060 XT 8 GB, Ryzen 5 5500, 16 GB RAM, CachyOS, and Proton-CachyOS with `ntsync`).
 
-No game files in here. Bring your own dump.
+## Key Modifications in `victory-xmem-lite`
 
-## Status (2026-11-27)
+- **PC FSR 4.1 Series S Support (`apps/victory/src/run.rs`)**: Enables PC FSR 4.1 upscaling in Series S mode at `1920x1080` to resolve black 3D rendering issues when console shader fallbacks fail.
+- **VRAM Allocation Cap (`crates/victory-gpu/src/um.rs`)**: Limits `card_memory` to `3072 MiB` to ensure smooth skin and decoration bakes while preserving ~4.4 GiB VRAM for open-world texture streaming.
+- **Removed Process Memory Caps (`run.sh`)**: Deletes the `systemd-run` `MemoryMax` and `MemorySwapMax` limits to prevent premature OOM kills and swap stalling.
+- **30 FPS & Lighting Preset (`run.conf.example`)**: Configures a Series S profile at `1920x1080` with `0.5` render scale, a locked 33.333 ms frame interval, high process priority, disabled ray tracing, and adjusted indirect lighting/crease shadows.
 
-About 44 fps at 1080p (Series X profile, ray tracing off) on the one machine
-tested: Ryzen 9 5950X, 32 GB, RX 9070 XT, Arch, Wine 11.22.
+## Performance & Requirements
 
-## Run
+- **Status (2026-12-01)**: Delivers a playable ~23–30 fps experience over extended open-world sessions on 16 GB system RAM / 8 GB VRAM hardware configurations.
+- **Kernel GTT Limit**: On 16 GB RAM machines, increase the kernel GTT limit to 16 GiB via boot parameters (`amdgpu.gttsize=16384 ttm.pages_limit=4194304`) in Limine, GRUB, or systemd-boot to avoid command submission memory errors during streaming.
 
-```sh
+## Usage
+
+Run the setup and launch workflow:
+```fish
 ./setup.sh
-echo 'GAME=/path/to/your/dump' > run.conf
+env PROTON=/usr/share/steam/compatibilitytools.d/proton-cachyos-slr ./setup.sh fsr4
+cp run.conf.example run.conf   # set GAME=/path/to/your/dump
 ./run.sh shaders
+./run.sh warm
 ./run.sh play
 ```
+For a complete list of configuration options, patch workflows, and file structures, please refer to the repository files in [lobomfz/victory-xmem](https://github.com/lobomfz/victory-xmem).
 
-`setup.sh` fetches and builds Mesa, vkd3d-proton, a wineserver for your Wine,
-the Windows SDK and VIctory itself. It names any tool it misses.
-Saves, caches and logs stay in `local/`.
+## Credits & License
 
-The first `play` prepares every pipeline from your dump before the game opens:
-several minutes and about 6 GiB of cache. If you interrupt it, run `play` again
-and it resumes.
-
-Settings go after the mode, or in `run.conf`:
-
-| Setting | Effect |
-|---------|--------|
-| `CONSOLE=series-s` | Series S profile |
-| `VICTORY_OUTPUT=2560x1440` | Render size |
-| `VICTORY_FULLSCREEN=1` | Borderless full screen |
-| `VICTORY_FULLSCREEN_RES=2560x1440` | Its size, if not the screen's |
-| `VICTORY_BVH_BUILDER=0` | No ray tracing |
-| `VICTORY_BVH_HARDWARE=0` | Ray tracing without the card's own node test |
-| `VICTORY_PAGES=0` | Title memory stays where it starts, RAM or card |
-| `VICTORY_FSR_4K=performance` | FSR 4 to 4K, after `./setup.sh fsr4` |
-| `VICTORY_SKIP_BINK=1` | Skip the title's movies that play once (logos, intro); `all` skips the looping menu backgrounds too (they stay dark). Off by default |
-| `MUTE=1` | No sound |
-
-## Patches
-
-`patches/` holds what changes in Mesa, vkd3d-proton and Wine
-(`<name>.<submodule>.patch`: in a submodule of it). Edit under
-`deps/<name>`, rebuild with `./setup.sh <name>`, save with
-`tools/patch.sh <name>`.
-
-## Credits
-
-[VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors,
-through [avatarmanz](https://github.com/avatarmanz/VIctory-7900XTX),
-[fxceless](https://github.com/fxceless/victory-fork),
-[DexNom](https://github.com/DexNom/VIctory),
-[Belobug](https://github.com/Belobug/VIctory-Belobug-AMD),
-[FQY55kai](https://github.com/FQY55kai/ZJOU-VICTORY),
-[myokex](https://github.com/myokex/victory-amd),
-[triippywhale](https://github.com/triippywhale/VIctory-7900XTX),
-[trustno1-coder](https://github.com/trustno1-coder/VIctory-NVIDIA),
-[PastiiJay](https://github.com/PastiiJay/klbf-lab), Geckomacabre,
-cxy0072019-sketch and [gassy](https://codeberg.org/erry/coasting/src/branch/sex) for being a larper
-
-## License
-
-GPL-3.0-or-later. See [LICENSE](LICENSE).
+- **VIctory xmem** by [lobomfz](https://github.com/lobomfz/victory-xmem) (`lobomfz/VIctory-xmem`), the foundational fork.
+- **VIctory** by Marvisak, avatarmanz, fxceless, DexNom, Belobug, FQY55kai, myokex, triippywhale, trustno1-coder, PastiiJay, Geckomacabre, cxy0072019-sketch, and gassy.
+- **License**: GPL-3.0-or-later (`LICENSE`).
