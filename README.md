@@ -73,7 +73,8 @@ Settings go after the mode, or in `run.conf`:
 
 | Setting | Effect |
 |---------|--------|
-| `VICTORY_FSR_4K=performance` | FSR 4 (quality, balanced, performance) to `VICTORY_OUTPUT`, 4K unless set; after `./setup.sh fsr4` |
+| `VICTORY_FSR_4K=performance` | FSR 4 (nativeaa, quality, balanced, performance) to `VICTORY_OUTPUT`, 4K unless set; after `./setup.sh fsr4` |
+| `VICTORY_FSR_4K=nativeaa` | FSR 4 anti-aliasing at full render resolution (no upscaling); e.g. `VICTORY_OUTPUT=2560x1440` keeps both render and output at 1440p |
 | `VICTORY_FSR_HOST=1` | FSR 4 for title's own upscaling at its sizes (Series S: 720p→1080p); after `./setup.sh fsr4` |
 | `VICTORY_FIDELITYFX_FRAMEGEN=1` | AMD frame gen (FSR 3.1) on top of FSR 4K; own UI plane stays sharp |
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame gen with that `conf.toml` profile (`LSFG_PROCESS` for 1.0) |
@@ -118,6 +119,9 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_LOG=warn` | Log level: `info` (default), `warn`, `error`, `off`; filters like `victory_gpu=warn,info`; `VERBOSE=1` restores Wine/vkd3d/DXVK logs |
 | `VICTORY_MENU=1` | In-game settings menu on `F1` (off by default); edits this table, saves to `local/menu.conf` |
 | `MUTE=1` | No sound |
+| `VICTORY_PRESENT_TIMING=1` | Log Present time, render presents, SDK frames, DXGI timestamps |
+| `VICTORY_NATIVE_GRAPHICS=1` | Native 0x1c8 pipelines cache variants by bound target formats, depth, samples, topology |
+| `VICTORY_SHADER_OPT=63` | Shader opt passes: 63 = default, 191 = +experimental (cache key includes this) |
 | `VICTORY_PRESENT_TIMING=1` | Log Present time, render presents, SDK frames, DXGI timestamps |
 | `VICTORY_NATIVE_GRAPHICS=1` | Native 0x1c8 pipelines cache variants by bound target formats, depth, samples, topology |
 | `VICTORY_SHADER_OPT=63` | Shader opt passes: 63 = default, 191 = +experimental (cache key includes this) |
