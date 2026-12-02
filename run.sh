@@ -126,10 +126,18 @@ case "$mode" in
 esac
 rm -f "$root/local/restart"
 if [ -n "${PROTON_DIR:-}" ]; then
-  systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
+  systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G \
+    --setenv=VK_DRIVER_FILES="$VK_DRIVER_FILES" \
+    --setenv=MESA_SHADER_CACHE_DIR="$MESA_SHADER_CACHE_DIR" \
+    --setenv=VKD3D_SHADER_CACHE_PATH="$VKD3D_SHADER_CACHE_PATH" \
+    -- \
     "$root/tools/play-wine.sh" "$exe" "${args[@]}"
 else
-  systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
+  systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G \
+    --setenv=VK_DRIVER_FILES="$VK_DRIVER_FILES" \
+    --setenv=MESA_SHADER_CACHE_DIR="$MESA_SHADER_CACHE_DIR" \
+    --setenv=VKD3D_SHADER_CACHE_PATH="$VKD3D_SHADER_CACHE_PATH" \
+    -- \
     unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
 fi
 code=$?

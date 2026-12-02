@@ -145,6 +145,14 @@ step_mesa() {
     rm -rf "$src_dir"
     mkdir -p "$src_dir"
     tar -xf "$tarball" -C "$src_dir" --strip-components=1
+    # Apply patches
+    git -C "$src_dir" init -q
+    git -C "$src_dir" add -A
+    git -C "$src_dir" commit -q -m "upstream"
+    git -C "$src_dir" apply --index "$root/patches/mesa.patch"
+    for sub in "$root/patches/mesa".*.patch; do
+      [ -f "$sub" ] && git -C "$src_dir" apply --index "$sub"
+    done
   fi
 
   if [ ! -f "$b/build.ninja" ]; then

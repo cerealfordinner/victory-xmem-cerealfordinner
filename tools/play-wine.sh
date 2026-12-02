@@ -4,6 +4,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 server=$root/deps/wineserver/server/wineserver
 wine_cmd="${WINE_BIN:-wine}"
 wineserver_cmd="${WINESERVER_BIN:-wineserver}"
+echo "play-wine.sh: VK_DRIVER_FILES=$VK_DRIVER_FILES" >&2
 if [ -z "${PROTON_DIR:-}" ] && [ "${VICTORY_WINE_VIEW_TREE:-1}" != 0 ] && [ -x "$server" ]; then
   if [ "$("$wine_cmd" --version)" = "$(cat "$root/deps/wineserver/version" 2>/dev/null)" ]; then
     mount --bind "$server" "$(command -v wineserver)" || exit 1
