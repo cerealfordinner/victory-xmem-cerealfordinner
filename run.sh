@@ -84,10 +84,14 @@ if [ -n "${LSFG_PROCESS:-}" ]; then unset DISABLE_LSFG; else export DISABLE_LSFG
 if [ "${VICTORY_NATIVE_COMPUTE:-}" = 1 ] && [ -z "${VICTORY_NATIVE_COMPUTE_ONLY:-}" ]; then
   export VICTORY_NATIVE_COMPUTE_ONLY=$(win "$root/config/native-compute.txt")
 fi
+total=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo)
 avail=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
 kept=$(sudo -n cat /sys/kernel/debug/ttm/page_pool 2>/dev/null | awk '/^total/{for(i=1;i<NF;i++) if($(i+1)=="of"){print int($i/256); exit}}')
 avail=$((avail+${kept:-0}))
-cap=$((avail-${KEEP_FREE:-8192}))
+# On 16 GiB hosts, keeping 8 GiB free leaves a ~2-4 GiB MemoryMax that forces
+# immediate swapping or fails shaders/warm; default to 2 GiB unless set.
+keep_free=${KEEP_FREE:-$(( total <= 18432 ? 2048 : 8192 ))}
+cap=$((avail-keep_free))
 if (( cap < 2048 )); then
   if [ "$mode" != play ]; then echo "not enough free memory: $avail MiB available"; exit 1; fi
   cap=2048
@@ -103,9 +107,16 @@ echo "Runtime: ${PROTON_DIR:-$WINE_BIN} | Binary: $exe"
 # and frames take seconds (both sessions play-1201: an 8.2 GiB cap, reached,
 # and all 2 GiB of swap used).
 if [ "$mode" = play ] && (( cap < ${WANT_RAM:-12288} )); then
-  echo "warning: the game may use $cap MiB of RAM ($avail MiB available, ${KEEP_FREE:-8192} kept free); below ${WANT_RAM:-12288} it swaps and stutters."
+  echo "warning: the game may use $cap MiB of RAM ($avail MiB available, $keep_free kept free); below ${WANT_RAM:-12288} it swaps and stutters."
   echo "         Close what holds memory (largest now below), or set KEEP_FREE lower in run.conf."
   ps -eo rss=,comm= --sort=-rss | head -5 | awk '{printf "         %6d MiB  %s\n", $1/1024, $2}'
+fi
+if [ "$mode" = play ]; then
+  gtt=$(awk '{if($1>m)m=$1} END{if(m>0)print int(m/1048576)}' /sys/class/drm/card*/device/mem_info_gtt_total 2>/dev/null)
+  if [ -n "$gtt" ] && (( gtt < 10240 )); then
+    echo "warning: GPU GTT is ${gtt} MiB (Linux defaults to 50% of RAM); below 10240 MiB the driver runs out of submission memory (0x887A0005)."
+    echo "         Add amdgpu.gttsize=12288 ttm.pages_limit=3145728 to your kernel command line and reboot."
+  fi
 fi
 cd "$root"
 case "$mode" in

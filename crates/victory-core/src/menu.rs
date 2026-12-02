@@ -325,6 +325,35 @@ mod tests {
             s.iter()
                 .any(|s| s.name == "VICTORY_OUTPUT" && s.default == "2560x1440")
         );
+        for (name, default) in [
+            ("VICTORY_PILLARBOX", ""),
+            ("VICTORY_LOD_SCALE", "1.0"),
+            ("VICTORY_SMALL_CULL", "1.0"),
+            ("VICTORY_VEHICLE_LOD_BIAS", "0.0"),
+        ] {
+            assert!(
+                s.iter().any(|s| s.name == name && s.default == default),
+                "missing {name}={default} in run.conf.default"
+            );
+        }
+    }
+
+    #[test]
+    fn all_real_defaults_choices_round_trip() {
+        let settings = parse_defs(include_str!("../../../run.conf.default"));
+        for (row, setting) in settings.iter().enumerate() {
+            for choice in &setting.choices {
+                let conf = format!("{}={choice}\n", setting.name);
+                let menu = Menu::new(settings.clone(), &conf, none);
+                assert_eq!(
+                    menu.value(row),
+                    Some(choice.as_str()),
+                    "{}={choice} should round-trip through parse()",
+                    setting.name
+                );
+                assert_eq!(menu.conf(), conf);
+            }
+        }
     }
 
     #[test]

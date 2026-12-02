@@ -35,6 +35,9 @@ VICTORY_FULLSCREEN=
 # choices: 1280x720|1664x936|1920x1080|2560x1440|3840x2160
 VICTORY_FULLSCREEN_RES=
 
+# With VICTORY_FULLSCREEN=1, black bars on non-16:9 screens.
+VICTORY_PILLARBOX=
+
 # Ray tracing (0: off).
 VICTORY_BVH_BUILDER=1
 
@@ -92,6 +95,18 @@ VICTORY_FSR_HOST=
 
 # Log time spent in Present and DXGI display timestamps.
 VICTORY_PRESENT_TIMING=
+
+# How far detailed models reach (0.05 to 1.0; lower: fewer draws, more pop-in).
+# choices: 0.25|0.35|0.5|0.75
+VICTORY_LOD_SCALE=1.0
+
+# Small object culling threshold (0.25 to 16; higher: small objects go sooner).
+# choices: 2.0|2.5|3.5|5.0|8.0
+VICTORY_SMALL_CULL=1.0
+
+# Simpler distant vehicles (-2 to 4; higher: simpler sooner).
+# choices: -1.0|0.5|1.5|2.5|4.0
+VICTORY_VEHICLE_LOD_BIAS=0.0
 
 # Skip the title's one-time movies; all: the looping menu backgrounds too.
 # choices: 1|all
