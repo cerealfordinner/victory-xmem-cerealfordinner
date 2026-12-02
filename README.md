@@ -6,10 +6,14 @@ console shares it, so nothing is copied back and forth every frame.
 
 No game files in here. Bring your own dump.
 
-## Status (2026-11-27)
+## Status (2026-12-02)
 
 About 44 fps at 1080p (Series X profile, ray tracing off) on the one machine
 tested: Ryzen 9 5950X, 32 GB, RX 9070 XT, Arch, Wine 11.22.
+
+Merged upstream performance PRs: `VICTORY_LATE_FENCE`, `VICTORY_PAGES=wc`, `VICTORY_UM_CARD_MB`,
+`VICTORY_PAGE_YIELD_PCT`, auto `VICTORY_CARD_PULL`, BrLock VIEWS, shader pure-load CSE,
+plus 13 RAGE 9 LOD switches (shadow, volumetric, foliage, world distance).
 
 ## Run
 
@@ -47,7 +51,11 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_PAGE_ADAPTIVE=1` | Adjust the discretionary page budget using migration time and render-thread present intervals |
 | `VICTORY_PAGE_SAMPLE=1`, `VICTORY_LOOP_PROBE=<shader hash prefix>` | Sample pages visited by a selected BVH traversal shader in a diagnostics build |
 | `VICTORY_POOL_MOVE=1` | Drain occupied texture blocks under VRAM pressure |
-| `VICTORY_CARD_PULL=0` | The CPU reads title memory on the card itself instead of by the card's copies; `1`: always by copies. Unset, copies only where the CPU reads the card's memory under 1000 MB/s (the log's `unified memory: the CPU reads` line says how fast) |
+| `VICTORY_CARD_PULL=0` | The CPU reads title memory on the card itself instead of by the card's copies; `1`: always by copies. Unset: copies only where the CPU reads the card's memory under 1000 MB/s (the log's `unified memory: the CPU reads` line says how fast) |
+| `VICTORY_LATE_FENCE=1` | Opt-in: let a waiting queue submit right behind an in-flight cross-queue fence signal without stalling the sender thread for the GPU to drain |
+| `VICTORY_PAGES=wc` | Title memory paging only for write-combined pools (those the title maps write-combined and writes but never reads). Other pools stay in system RAM. `0`: all pools stay where they start. Unset: every paged pool moves. |
+| `VICTORY_UM_CARD_MB=<mb>` | VRAM budget for title memory on unified-memory cards (e.g. `8192` for 8 GiB). Default: auto from VRAM size. |
+| `VICTORY_PAGE_YIELD_PCT=<pct>` | Cold pages yield early above this VRAM % (50–95) when GTT has headroom. Unset/0: off (cold pages wait for texture pressure). |
 | `VICTORY_PAGES_SEEN=1` | Also move to the card title pages it was only shown, never read hot (off: they filled VRAM at 8 MB/s) |
 | `KEEP_FREE=4096` | MiB of RAM left to the rest of the system (default 8192); the game gets what is available less this, and stutters under 12 GiB |
 | `VICTORY_FSR_4K=performance` | FSR 4 (quality, balanced or performance) to `VICTORY_OUTPUT`, 4K unless set, after `./setup.sh fsr4` |
@@ -58,6 +66,15 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_LOD_SCALE=0.35` | How far detailed models reach: 1.0 (the title's) is 1,000 m, 0.1 is 145 m. 0.05 to 1.0; fewer draws, more pop-in |
 | `VICTORY_SMALL_CULL=2.5` | Small objects go sooner the higher it is (the title's 1.0; 0.25 to 16) |
 | `VICTORY_VEHICLE_LOD_BIAS=0.5` | Simpler distant vehicles the higher it is (the title's 0.0; -2 to 4) |
+| `VICTORY_SHADOW_EXTRAS=0` | Disable alpha-tinted and particle shadows (the title's own) |
+| `VICTORY_LOW_VOLUMETRIC=1` | Force volumetric/reflection map to 128 px / 7 mips (saves VRAM) |
+| `VICTORY_VOLUMETRIC_QUALITY=0..3` | Volumetrics raymarch & lighting quality: 0=low, 1=med, 2=high, 3=ultra |
+| `VICTORY_TREE_TESS=0` | Disable tree tessellation |
+| `VICTORY_TREE_QUALITY=0..3` | Tree quality (primary + secondary): 0=low, 1=med, 2=high, 3=ultra |
+| `VICTORY_FOLIAGE_TIER=0` | Foliage distance tier 0 (closest pop-in) |
+| `VICTORY_TESS_LOW=1` | Force tessellation & deepsurface quality to low |
+| `VICTORY_ITER_TIER=0` | Subsystem iteration-count tier 0 |
+| `VICTORY_WORLD_DIST_SCALE=<float>` | World LOD distance scale (0.05–1.0; squared multiplier on LOD0/1/2 distances) |
 | `VICTORY_SKIP_BINK=1` | Skip the title's movies that play once (logos, intro); `all` skips the looping menu backgrounds too (they stay dark). Off by default |
 | `VICTORY_WARM=0` | Open the game without preparing pipelines first; they are made at first use |
 | `VICTORY_PLACED_COPIED=1` | Share GPU-written mips with compatible placed views, including views made after a copy. Off by default |
