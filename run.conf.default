@@ -1,5 +1,5 @@
-# Every setting the in-game menu (VICTORY_MENU=1, F1) lists, with what it does.
-# Add a switch here and it shows up in the menu.
+# Every setting the in-game menu (F1; VICTORY_MENU=0 turns it off) lists, with
+# what it does. Add a switch here and it shows up in the menu.
 #
 # Format: comment lines above a NAME=default line are its description;
 # "# choices: a|b|c" lists the values the menu cycles through (default 0|1);
@@ -97,20 +97,76 @@ VICTORY_FSR_HOST=
 VICTORY_PRESENT_TIMING=
 
 # How far detailed models reach (0.05 to 1.0; lower: fewer draws, more pop-in).
-# choices: 0.25|0.35|0.5|0.75
+# choices: 0.05|0.1|0.15|0.25|0.35|0.5|0.75
 VICTORY_LOD_SCALE=1.0
 
-# Small object culling threshold (0.25 to 16; higher: small objects go sooner).
-# choices: 2.0|2.5|3.5|5.0|8.0
+# Small object culling threshold (0.25 to 128; higher: small objects go sooner).
+# choices: 2.0|2.5|3.5|5.0|8.0|12.0|16.0
 VICTORY_SMALL_CULL=1.0
 
 # Simpler distant vehicles (-2 to 4; higher: simpler sooner).
 # choices: -1.0|0.5|1.5|2.5|4.0
 VICTORY_VEHICLE_LOD_BIAS=0.0
 
+# RAGE 9 engine detail. All optional; unset keeps the title's own setting.
+# Shadow map resolution (lower: softer shadows, fewer bytes).
+# choices: 512|768|1024|1280|1536|2048
+VICTORY_LOW_SHADOWS=
+
+# Active shadow cascades (1 to 3; fewer: less shadow work).
+# choices: 1|2|3
+VICTORY_SHADOW_CASCADES=
+
+# Shorten the extended and 4-cascade shadow distances.
+# choices: low
+VICTORY_SHADOW_DIST=
+
+# Grass shadows off.
+# choices: 0
+VICTORY_GRASS_SHADOWS=
+
+# Alpha-tinted and particle shadows off.
+# choices: 0
+VICTORY_SHADOW_EXTRAS=
+
+# Force the 128px, 7-mip volumetric/reflection map.
+# choices: 1
+VICTORY_LOW_VOLUMETRIC=
+
+# Volumetric raymarch and lighting quality (0: low, 3: ultra).
+# choices: 0|1|2|3
+VICTORY_VOLUMETRIC_QUALITY=
+
+# Tree LOD quality (0: low, 3: ultra).
+# choices: 0|1|2|3
+VICTORY_TREE_QUALITY=
+
+# Tree tessellation off.
+# choices: 0
+VICTORY_TREE_TESS=
+
+# Foliage distance tier (0: low).
+# choices: 0
+VICTORY_FOLIAGE_TIER=
+
+# Tessellation and deepsurface quality forced to low.
+# choices: 1
+VICTORY_TESS_LOW=
+
+# Subsystem iteration-count tier (0: low).
+# choices: 0
+VICTORY_ITER_TIER=
+
+# Scale the squared world LOD0/LOD1/LOD2 distances (0.05 to 1.0).
+# choices: 0.05|0.1|0.25|0.45|0.6|0.8|1.0
+VICTORY_WORLD_DIST_SCALE=
+
 # Skip the title's one-time movies; all: the looping menu backgrounds too.
 # choices: 1|all
 VICTORY_SKIP_BINK=
+
+# Skip only the intro movie, straight to the menu (the other movies play).
+VICTORY_SKIP_INTRO=
 
 # 0: open the game without preparing pipelines first (made at first use).
 VICTORY_WARM=
