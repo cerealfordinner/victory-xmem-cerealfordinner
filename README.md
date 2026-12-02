@@ -8,7 +8,7 @@ No game files in here. Bring your own dump.
 
 ## Status
 
-Project is currently being rewritten. PRs are fine, but many will not carry over to the rewrite. No ETA yet.  
+Project owner is currently working on a rewrite in a new repo (private ATM). xmem is still maintained and will continue to improve.  
 
 ## Run
 
@@ -132,6 +132,31 @@ Input: a gamepad connected or the keyboard as a pad while the window has focus:
 | F / H | stick clicks |
 | Esc, Tab | Menu, View |
 
+With `VICTORY_KBM_PC=1` (off by default), the keyboard and mouse use a PC-style layout:
+
+| Input | Pad |
+|---|---|
+| `W A S D` | left stick |
+| `I J K L` | right stick fallback (mouse look when locked) |
+| mouse | right stick; `F2` or the backtick/tilde key locks/unlocks; `Esc`/`P` unlocks |
+| left mouse / right mouse | RT / LT |
+| `Left Shift` / `Right Shift`, `Enter` | A (sprint, confirm) |
+| `Space`, `X` | X (jump, climb, vault) |
+| `R`, `Backspace` | B (reload/melee, back/cancel) |
+| `F` | Y (enter/exit vehicle) |
+| `Tab` | LB (weapon wheel) |
+| `Q` | RB (cover/handbrake) |
+| `Left Ctrl` / `Right Ctrl` | L3 (crouch/stealth/horn) |
+| `C`, `Caps Lock`, `H`, middle mouse | R3 (look behind/special) |
+| `E`, `Right arrow` | D-pad Right (interact/talk) |
+| `Up arrow`, `M` | D-pad Up (phone/menu) |
+| `Down arrow`, `Z` | D-pad Down (character wheel/minimap) |
+| `Left arrow`, `G` | D-pad Left (throw/context left) |
+| `Esc` | Menu (also unlocks mouse look) |
+| `P` | Pause/Map (also unlocks mouse look) |
+| `V` | View |
+
+`VICTORY_MOUSE_SENS` scales mouse look; `VICTORY_MOUSE_INVERT_Y=1` inverts Y.
 
 ## Patches
 
