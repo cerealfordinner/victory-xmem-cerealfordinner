@@ -21,6 +21,7 @@ plus 13 RAGE 9 LOD switches (shadow, volumetric, foliage, world distance).
 ./setup.sh
 # The first run asks for your game folder and writes run.conf (or write GAME=/path/to/your/dump in it)
 ./run.sh shaders
+./run.sh warm    # optional: pre-compile pipelines used in previous runs (resumes if interrupted)
 ./run.sh play
 ```
 
@@ -28,11 +29,11 @@ plus 13 RAGE 9 LOD switches (shadow, volumetric, foliage, world distance).
 the Windows SDK and VIctory itself. It names any tool it misses.
 Saves, caches and logs stay in `local/`.
 
-The first `play` prepares every pipeline from your dump before the game opens:
-several minutes and about 6 GiB of cache. If you interrupt it, run `play` again
-and it resumes. With `VICTORY_WARM=0` the game opens at once
-instead and each pipeline is made the first time it is drawn: missing
-geometry and stutter at first, less each run as the cache fills.
+`./run.sh warm` pre-compiles all pipelines the game has used before (from
+`early-pipelines.txt`) in parallel background processes, storing them in
+`local/pipelines/` (~6 GiB). It resumes if interrupted. The first `play`
+does the same if the cache is empty; with `VICTORY_WARM=0` the game opens
+at once and pipelines are compiled on first draw (stutter at first, less each run).
 
 Settings go after the mode, or in `run.conf`:
 
