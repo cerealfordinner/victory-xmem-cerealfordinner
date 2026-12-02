@@ -4,7 +4,8 @@ source "$(dirname "$(readlink -f "$0")")/env.sh"
 deps=$root/deps
 sys=$WINEPREFIX/drive_c/windows/system32
 
-MESA=(https://gitlab.freedesktop.org/mesa/mesa.git mesa-26.3.1)
+# Mesa release tarball (avoids gitlab.freedesktop.org shallow clone issues)
+MESA=(https://archive.mesa3d.org/mesa-26.3.1.tar.xz mesa-26.3.1.tar.xz)
 VKD3D=(https://github.com/HansKristian-Work/vkd3d-proton 71cae091b06571e51446cf2a937f0b04c237c04d)
 WINE=(https://gitlab.winehq.org/wine/wine.git)
 XWIN=(https://github.com/Jake-Shadle/xwin/releases/download/0.10.0/xwin-0.10.0-x86_64-unknown-linux-musl.tar.gz d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88)
@@ -126,10 +127,24 @@ step_dlls() {
 }
 
 step_mesa() {
-  source_of mesa "${MESA[@]}"
-  local b=$deps/mesa/build
+  local tarball_url=${MESA[0]}
+  local tarball_name=${MESA[1]}
+  local tarball="$deps/$tarball_name"
+  local src_dir="$deps/mesa"
+  local b=$src_dir/build
+
+  if [ ! -d "$src_dir/meson.build" ]; then
+    echo "fetching mesa $tarball_name"
+    curl -fL --retry 3 -sS -o "$tarball.part" "$tarball_url"
+    mv "$tarball.part" "$tarball"
+    echo "extracting mesa"
+    rm -rf "$src_dir"
+    mkdir -p "$src_dir"
+    tar -xf "$tarball" -C "$src_dir" --strip-components=1
+  fi
+
   if [ ! -f "$b/build.ninja" ]; then
-    logged mesa meson setup "$b" "$deps/mesa" --prefix "$deps/mesa-inst" --buildtype release -Db_ndebug=true \
+    logged mesa meson setup "$b" "$src_dir" --prefix "$deps/mesa-inst" --buildtype release -Db_ndebug=true \
       -Dvulkan-drivers=amd -Dgallium-drivers= -Dplatforms=x11,wayland -Dllvm=disabled \
       -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dgbm=disabled -Dglx=disabled -Degl=disabled \
       -Dvideo-codecs= -Dvulkan-layers= -Dtools=
