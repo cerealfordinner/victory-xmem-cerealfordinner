@@ -114,8 +114,13 @@ case "$mode" in
   play) args=(run "$(win "$GAME/game_scarlett_master.exe")" --execute --console "${CONSOLE:-series-x}");;
 esac
 rm -f "$root/local/restart"
-systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
-  unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
+if [ -n "${PROTON_DIR:-}" ]; then
+  systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
+    "$root/tools/play-wine.sh" "$exe" "${args[@]}"
+else
+  systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
+    unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
+fi
 code=$?
 if [ -f "$root/local/restart" ]; then
   # The in-game menu asked for a restart with the settings it saved.

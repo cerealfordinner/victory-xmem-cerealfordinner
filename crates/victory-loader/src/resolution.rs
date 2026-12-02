@@ -46,7 +46,6 @@
 
 use crate::frame_rate::Patched;
 
-#[cfg(any(windows, test))]
 mod ui_plane;
 #[cfg(any(windows, test))]
 mod viewbox;
