@@ -158,7 +158,7 @@ struct Ranges(BTreeMap<u64, u64>, Option<(u64, u64)>);
 
 impl Ranges {
     fn new(size: u64) -> Ranges {
-        Ranges(BTreeMap::from([(0, size)]), None)
+        Ranges(BTreeMap::from([(0, size)]), Some((0, size)))
     }
 
     /// The tightest place for `len` bytes at a multiple of `align`: the free
@@ -169,6 +169,33 @@ impl Ranges {
     /// to give back (foxhound b90bb90: 1.1 to 1.9 GB free in blocks while
     /// new textures went without).
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
+        // Fast path: single free range (common case for fresh or nearly-fresh blocks)
+        if self.0.len() == 1 {
+            let (&start, &size) = self.0.iter().next().unwrap();
+            let at = start.next_multiple_of(align);
+            if at + len <= start + size {
+                self.0.remove(&start);
+                if at > start {
+                    self.0.insert(start, at - start);
+                }
+                if at + len < start + size {
+                    self.0.insert(at + len, start + size - at - len);
+                }
+                // Initialize cache with the max free range size for this alignment
+                self.1 = Some((align, self.0.values().copied().max().unwrap_or(0)));
+                return Some(at);
+            }
+            return None;
+        }
+
+        // Quick check: if the largest free range can't fit even before alignment,
+        // we can reject immediately.
+        if let Some(&max_size) = self.0.values().max()
+            && max_size < len + align - 1
+        {
+            return None;
+        }
+
         let mut best: Option<(u64, u64, u64, u64)> = None;
         for (&start, &size) in &self.0 {
             let at = start.next_multiple_of(align);
@@ -192,6 +219,8 @@ impl Ranges {
         if at + len < start + size {
             self.0.insert(at + len, start + size - at - len);
         }
+        // Update cache with the max free range size for this alignment
+        self.1 = Some((align, self.0.values().copied().max().unwrap_or(0)));
         Some(at)
     }
 
@@ -205,8 +234,14 @@ impl Ranges {
         if let Some(size) = self.0.remove(&(start + len)) {
             len += size;
         }
+        // Update cache: invalidate if alignment doesn't match, or update max free range
         if let Some((align, max)) = &mut self.1 {
-            *max = (*max).max((start + len).saturating_sub(start.next_multiple_of(*align)));
+            let free_after_align = (start + len).saturating_sub(start.next_multiple_of(*align));
+            if free_after_align > *max {
+                *max = free_after_align;
+            }
+        } else {
+            self.1 = Some((0, self.0.values().copied().max().unwrap_or(0)));
         }
         self.0.insert(start, len);
     }
