@@ -353,6 +353,21 @@ fn sweep_steps(all: bool) {
     static STEP_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let spaced = 1000 / STEPS as u64;
+    // A look at the textures for the card's memory spread over looks
+    // (`resource::lap_open`) goes on at every other turn until it is done.
+    static LAP_TURN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !all
+        && crate::resource::lap_open()
+        && now >= STEP_AT.load(Ordering::Relaxed) + spaced
+        && !LAP_TURN.fetch_xor(true, Ordering::Relaxed)
+    {
+        STEP_AT.store(now, Ordering::Relaxed);
+        let began = crate::clock::Instant::now();
+        let _span = crate::timeline::span(NAMES[STEPS - 1]);
+        crate::resource::let_go_idle();
+        sweep_step_timed(NAMES[STEPS - 1], began.elapsed());
+        return;
+    }
     for _ in 0..STEPS {
         let step = NEXT.load(Ordering::Relaxed) % STEPS;
         let last = LAST[step].load(Ordering::Relaxed);
