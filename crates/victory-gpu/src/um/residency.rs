@@ -1,3 +1,4 @@
+use super::pressure_budget::{LOW, PressureController, PressureSample, RESERVE};
 use super::*;
 use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, RwLock};
@@ -12,8 +13,6 @@ const READ: usize = 4096;
 const PROBATION: u8 = 10;
 const WARM: u8 = 2;
 const STALE: u8 = 16;
-const RESERVE: u64 = 768 << 20;
-const LOW: u64 = 384 << 20;
 /// Hysteresis below `VICTORY_PAGE_YIELD_PCT` when shedding cold pages early.
 const YIELD_HYSTERESIS_PCT: u64 = 3;
 const RUN: usize = 16;
@@ -482,6 +481,11 @@ fn runs(mut moves: Vec<Move>, most: usize) -> Vec<(usize, usize, usize)> {
     runs
 }
 
+fn pressure_budget_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_POOL_PRESSURE_BUDGET"))
+}
+
 fn govern() {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
@@ -489,14 +493,15 @@ fn govern() {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
     let mut ticks = 0u64;
     let mut budget = most();
+    let mut pressure = PressureController::default();
     loop {
         std::thread::sleep(TICK);
         ticks += 1;
-        tick(ticks, &mut budget);
+        tick(ticks, &mut budget, &mut pressure);
     }
 }
 
-fn tick(ticks: u64, budget: &mut usize) {
+fn tick(ticks: u64, budget: &mut usize, pressure: &mut PressureController) {
     let pools = POOLS.read().unwrap_or_else(|e| e.into_inner()).clone();
     let active = || {
         pools
@@ -559,15 +564,50 @@ fn tick(ticks: u64, budget: &mut usize) {
     let Some(um) = get() else {
         return;
     };
-    let Some((_, room)) = um.vram else {
+    let Some((_, baseline_room)) = um.vram else {
         return;
     };
-    let Some((total, used)) = um.usage() else {
+    let enabled = pressure_budget_on();
+    let Some((total, used)) = um.usage().filter(|&(total, _)| !enabled || total != 0) else {
+        if enabled {
+            // A missing physical sample must also invalidate the adaptive cap.
+            // Skip this tick because physical headroom is unknown.
+            pressure.reset();
+        }
         return;
     };
-    let free = total.saturating_sub(used);
-    COUNTS[FREE_MB].store(free >> 20, Ordering::Relaxed);
+    let pass = ticks.is_multiple_of(wave());
     let live = LIVE_VRAM.load(Ordering::Relaxed);
+    let physical_free = total.saturating_sub(used);
+    let mut free = physical_free;
+    if pass && baseline_room != 0 && enabled {
+        let sample = crate::host::made_host()
+            .and_then(|host| host.video_memory())
+            .map(|[budget, usage, ..]| PressureSample {
+                total_vram: total,
+                physical_used: used,
+                process_budget: budget,
+                process_usage: usage,
+            });
+        let (next_room, eff_free) = pressure.update(baseline_room, live, sample);
+        if let Some(ef) = eff_free {
+            free = ef;
+            tracing::debug!(
+                budget = sample.map_or(0, |s| s.process_budget),
+                usage = sample.map_or(0, |s| s.process_usage),
+                physical_free,
+                guest_live = live,
+                guest_limit = next_room,
+                "guest VRAM pressure budget"
+            );
+        }
+    }
+    let room = if enabled {
+        pressure.room(baseline_room)
+    } else {
+        baseline_room
+    };
+    COUNTS[FREE_MB].store(free >> 20, Ordering::Relaxed);
     let (mut up, mut cold, mut on_card): (Vec<Move>, Vec<Move>, Vec<Move>) = Default::default();
     let mut reached: Vec<Move> = Vec::new();
     // On the card, not heated for STALE busy ticks (~3 s) and hit at most
