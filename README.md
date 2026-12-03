@@ -36,6 +36,37 @@ The full tool and `pkg-config` lists are in [docs/BUILD.md](docs/BUILD.md).
 `wine` is required when Proton is not used. Proton is auto-detected unless
 `USE_SYSTEM_WINE=1`; `PROTON=` overrides the detection.
 
+Settings go after the mode, or in `run.conf`:
+
+| Setting | Effect |
+|---------|--------|
+| `CONSOLE=series-s` | Series S profile |
+| `VICTORY_OUTPUT=2560x1440` | Output size: 1280x720, 1664x936, 1920x1080, 2560x1440 or 3840x2160. 2560x1440 by default; with FSR 4, 3840x2160 unless set |
+| `VICTORY_FULLSCREEN=1` | Borderless full screen |
+| `VICTORY_FULLSCREEN_RES=2560x1440` | Its size, if not the screen's |
+| `VICTORY_BVH_BUILDER=0` | No ray tracing |
+| `VICTORY_BVH_HARDWARE=0` | Ray tracing without the card's own node test |
+| `VICTORY_PAGES=0` | Title memory stays where it starts, RAM or card |
+| `VICTORY_PAGE_PASS_MS`, `VICTORY_PAGE_MOVE_MB` | Paging interval and pass budget, default 400 ms and 32 MiB |
+| `VICTORY_PAGE_ADAPTIVE=1` | Adjust the discretionary page budget using migration time and render-thread present intervals |
+| `VICTORY_PAGE_SAMPLE=1`, `VICTORY_LOOP_PROBE=<shader hash prefix>` | Sample pages visited by a selected BVH traversal shader in a diagnostics build |
+| `VICTORY_POOL_MOVE=1` | Drain occupied texture blocks under VRAM pressure |
+| `VICTORY_CARD_PULL=0` | The CPU reads title memory on the card itself (about 100 MB/s) instead of by the card's copies |
+| `VICTORY_PAGES_SEEN=1` | Also move to the card title pages it was only shown, never read hot (off: they filled VRAM at 8 MB/s) |
+| `KEEP_FREE=4096` | MiB of RAM left to the rest of the system (default 8192); the game gets what is available less this, and stutters under 12 GiB |
+| `VICTORY_FSR_4K=performance` | FSR 4 (quality, balanced or performance) to `VICTORY_OUTPUT`, 4K unless set, after `./setup.sh fsr4` |
+| `VICTORY_FIDELITYFX_FRAMEGEN=1` | AMD frame generation (FSR 3.1) on top of `VICTORY_FSR_4K`. An interface the title presents on a plane of its own stays sharp; otherwise it is interpolated with the scene |
+| `VICTORY_UI_PLANE=3840x2160` | Separate 4K HUD plane, including with host FSR |
+| `VICTORY_FSR_HOST=1` | FSR 4 for the title's own upscaling at its own sizes, any profile (Series S: 720p to 1080p), after `./setup.sh fsr4` |
+| `VICTORY_PRESENT_TIMING=1` | Log time spent in Present, successful render presents, SDK-generated frames and DXGI display timestamps where available |
+| `VICTORY_SKIP_BINK=1` | Skip the title's movies that play once (logos, intro); `all` skips the looping menu backgrounds too (they stay dark). Off by default |
+| `VICTORY_WARM=0` | Open the game without preparing pipelines first; they are made at first use |
+| `VICTORY_PLACED_COPIED=1` | Share GPU-written mips with compatible placed views, including views made after a copy. Off by default |
+| `VICTORY_KEEP_GPU_WRITTEN=1` | Preserve individual GPU-written mips through deferred title uploads. Enabled by `VICTORY_PLACED_COPIED=1` unless explicitly set to `0` |
+| `VICTORY_READ_MAP=` | Empty disables the DirectStorage read-ahead map (default `~/.cache/victory/read-map.txt` in `run.sh`) |
+| `VICTORY_PREFETCH_MB=40960` | MiB cap per session for background read-ahead prefetching into the OS page cache |
+| `MUTE=1` | No sound |
+
 ## Build and update
 
 `setup.sh` fetches and builds Mesa, vkd3d-proton, a patched Wine server (unless
