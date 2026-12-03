@@ -1291,6 +1291,17 @@ pub(crate) fn keep_host_buffers() -> bool {
     })
 }
 
+/// Run the sweep behind in-flight submissions instead of forcing a settle
+/// every 1.5 s when flights are in the air. Experimental; reduces CPU stalls.
+pub(crate) fn sweep_settle() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_SWEEP_SETTLE");
+        tracing::info!(on, "sweep runs behind flights (VICTORY_SWEEP_SETTLE)");
+        on
+    })
+}
+
 /// Whether the card's memory in use was at or over its budget at a look at
 /// most a tenth of a second ago (no budget known: not over).
 pub(crate) fn card_over_budget_lately() -> bool {
@@ -4490,7 +4501,14 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sweep_settle = sweep_settle();
         if !behind {
+            sweep();
+            SWEPT.store(now_ms(), Ordering::Relaxed);
+        } else if sweep_settle {
+            // VICTORY_SWEEP_SETTLE=1: run sweep behind flights without forcing
+            // a full settle. The sweep only lets go of what no in-flight list
+            // references, so it's safe to run without waiting for flights.
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {

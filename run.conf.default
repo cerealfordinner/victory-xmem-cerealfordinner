@@ -226,11 +226,16 @@ VICTORY_PAGE_MOVE_MB=32
 
 # Adjust the paging budget using migration time and present intervals.
 # label: Adaptive paging
-VICTORY_PAGE_ADAPTIVE=
+VICTORY_PAGE_ADAPTIVE=1
+
+# Opt-in VRAM percentage above which cold pages yield early before the
+# texture governor starts evicting (50..=95; 0 = off).
+# label: Early cold page yield VRAM %
+VICTORY_PAGE_YIELD_PCT=75
 
 # Also move to the card pages it was only shown, never read hot.
 # label: Page memory only shown
-VICTORY_PAGES_SEEN=
+VICTORY_PAGES_SEEN=1
 
 # Drain occupied texture blocks under VRAM pressure.
 # label: Compact texture memory
@@ -239,7 +244,7 @@ VICTORY_POOL_MOVE=
 # How title memory on the card is read: 0 by the CPU itself, 1 by the card's
 # copies; unset, by copies only where the CPU reads it under 1000 MB/s.
 # label: Video memory read mode
-VICTORY_CARD_PULL=
+VICTORY_CARD_PULL=0
 
 # Group GPU readback of title memory up to 16 MiB (0: 4 MiB copies).
 # label: Batched video memory reads
@@ -268,6 +273,11 @@ VICTORY_RAM_GUARD_STALL=
 # Submit behind in-flight cross-queue fences instead of draining on the CPU.
 # label: Late fence submission
 VICTORY_LATE_FENCE=
+
+# Run the sweep behind in-flight submissions instead of forcing a settle
+# every 1.5 s when flights are in the air. Experimental; reduces CPU stalls.
+# label: Sweep behind flights
+VICTORY_SWEEP_SETTLE=
 
 # Share GPU-written mips with compatible placed views.
 # label: Share GPU-written mips
