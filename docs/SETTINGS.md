@@ -32,6 +32,7 @@ choices or the accepted range.
 | `VICTORY_LATE_FENCE` | unset | 0, 1 | Submits behind in-flight cross-queue fences instead of draining on the CPU. Helps some 1% lows (empirical) |
 | `VICTORY_TEXTURE_STREAM_FRAME` | unset | 0, 1 | Opt in to a shared 1–4 ms per-frame limit covering incremental `by_due`-indexed background texture queue scans and preparation. Bake and material requests use their existing limits |
 | `VICTORY_RECORD_REFRESH_FRONT` | unset | 0, 1 | `1`: prepare each list's wide refresh summary when recording ends and reuse it at submission. Experimental; trades recorder time and memory for less submit-time work |
+| `VICTORY_ASK_AHEAD_SCOPED` | unset | 0, 1 | Opt in to holding only the ranges queried by standalone write-watch batches. Whole-submission queries keep their existing full-range hold |
 | `VICTORY_BAKE_SOURCES_ONLY` | unset | 0, 1 | Prepare a decoration bake's named textures and skip the broad pre-bake queue pass only for a complete recognized binding layout with successful preparation. Experimental. Missing inputs or failed preparation retain the broad pass |
 
 ### Input and audio
