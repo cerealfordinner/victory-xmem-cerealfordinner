@@ -30,7 +30,7 @@ export VICTORY_DXC=$(win "$root/deps/dxc") VICTORY_DXIL=$(win "$root/deps/dxc/dx
 if [ -f "$root/deps/fsr4/amd_fidelityfx_upscaler_dx12.dll" ]; then
   export VICTORY_FIDELITYFX_DIR=$(win "$root/deps/fsr4") FSR4_UPGRADE=1
 fi
-export DISABLE_LSFGVK=1
+export DISABLE_LSFGVK="${DISABLE_LSFGVK:-1}"
 unset MLFG_UPGRADE FSR_FG_WATERMARK || true
 export RADV_PERFTEST="${RADV_PERFTEST:+$RADV_PERFTEST,}nosam"
 if [ "${MUTE:-0}" = 1 ]; then source "$root/tools/mute.sh"; mute; fi
