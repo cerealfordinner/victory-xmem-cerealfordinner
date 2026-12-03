@@ -13,6 +13,7 @@ mod cpu_reservation;
 pub mod lazy;
 mod pressure_budget;
 pub(crate) mod residency;
+pub(crate) mod residency_ranking;
 pub use residency::window_on_card;
 pub(crate) use cpu_reservation::{cpu_ask, cpu_pointer};
 

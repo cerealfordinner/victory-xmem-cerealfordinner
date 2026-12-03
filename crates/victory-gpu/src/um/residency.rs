@@ -1,8 +1,11 @@
 use super::pressure_budget::{LOW, PressureController, PressureSample, RESERVE};
+use super::residency_ranking::{self, Move};
 use super::*;
 use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
+
+mod shadow;
 
 const TICK: Duration = Duration::from_millis(200);
 const COLD: u8 = 150;
@@ -116,11 +119,96 @@ fn next_budget(pages: usize, maximum: usize, move_us: u64, interval_us: u64) -> 
     }
 }
 
+#[cfg(feature = "diagnostics")]
+mod access {
+    use super::*;
+
+    pub(super) const CPU: u8 = 1;
+    pub(super) const GPU_HINT: u8 = 2;
+
+    pub(super) fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_POOL_ACCESS"))
+    }
+
+    pub(super) struct Pool {
+        generation: u64,
+        pages: Box<[AtomicU8]>,
+    }
+
+    impl Pool {
+        pub(super) fn new(pages: usize) -> Option<Self> {
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            enabled().then(|| Self {
+                generation: NEXT.fetch_add(1, Ordering::Relaxed),
+                pages: (0..pages).map(|_| AtomicU8::new(0)).collect(),
+            })
+        }
+
+        pub(super) fn note(&self, page: usize, bits: u8) {
+            let at = &self.pages[page];
+            if at.load(Ordering::Relaxed) & bits != bits {
+                at.fetch_or(bits, Ordering::Relaxed);
+            }
+        }
+
+        fn groups(&self) -> [usize; 4] {
+            let mut out = [0; 4];
+            for page in &self.pages {
+                out[usize::from(page.load(Ordering::Relaxed))] += 1;
+            }
+            out
+        }
+
+        pub(super) fn report(&self, id: usize, closed: bool) {
+            let [unobserved, cpu_only, gpu_hint_only, both] = self.groups();
+            tracing::info!(
+                pool = id, generation = self.generation, closed, unobserved, cpu_only, gpu_hint_only, both,
+                "observed access by physical title-memory page"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn repeated_alias_observations_do_not_count_a_page_twice() {
+        let pool = Pool {
+            generation: 1,
+            pages: (0..5).map(|_| AtomicU8::new(0)).collect(),
+        };
+        pool.note(1, CPU);
+        pool.note(1, CPU);
+        pool.note(2, GPU_HINT);
+        pool.note(3, GPU_HINT);
+        pool.note(3, CPU);
+        assert_eq!(pool.groups(), [2, 1, 1, 1]);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccessRanking {
+    Off,
+    Shadow,
+    On,
+}
+
+fn access_ranking() -> AccessRanking {
+    static MODE: OnceLock<AccessRanking> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_POOL_ACCESS_RANK").as_deref() {
+        Ok("1") => AccessRanking::On,
+        Ok("shadow") => AccessRanking::Shadow,
+        _ => AccessRanking::Off,
+    })
+}
+
 struct Paged {
     window: usize,
     bytes: u64,
     opened: u64,
     combined: AtomicBool,
+    #[cfg(feature = "diagnostics")]
+    observation: Option<access::Pool>,
+    last_cpu: Option<Box<[AtomicU64]>>,
     age: Box<[AtomicU8]>,
     hits: Box<[AtomicU8]>,
     flags: Box<[AtomicU8]>,
@@ -130,6 +218,18 @@ struct Paged {
 }
 
 impl Paged {
+    /// Record on the current physical pool object, shared by all aliases.
+    /// The reverse view check rejects an old forward entry after id reuse.
+    fn note_cpu_access(&self, id: usize, index: usize, at: usize, now: u64) {
+        if let Some(last) = &self.last_cpu
+            && last[index].load(Ordering::Relaxed) < now
+            && self.views_of(index).any(|view| view == at)
+            && forward(at >> 16) == Some((id, index))
+        {
+            last[index].fetch_max(now, Ordering::Relaxed);
+        }
+    }
+
     fn pages(&self) -> usize {
         self.flags.len()
     }
@@ -193,6 +293,10 @@ pub(super) fn opened(id: usize, window: usize, bytes: u64, card: bool, combined:
         bytes,
         opened: BUSY_TICKS.load(Ordering::Relaxed),
         combined: AtomicBool::new(combined),
+        #[cfg(feature = "diagnostics")]
+        observation: access::Pool::new(pages),
+        last_cpu: (access_ranking() != AccessRanking::Off)
+            .then(|| (0..pages).map(|_| AtomicU64::new(0)).collect()),
         age: (0..pages).map(|_| AtomicU8::new(u8::MAX)).collect(),
         hits: bytes_of(pages),
         flags: (0..pages)
@@ -224,6 +328,10 @@ pub(super) fn closed(id: usize) -> Option<u64> {
         .unwrap_or_else(|e| e.into_inner())
         .get_mut(id)
         .and_then(Option::take)?;
+    #[cfg(feature = "diagnostics")]
+    if let Some(observation) = &paged.observation {
+        observation.report(id, true);
+    }
     Some(
         (0..paged.pages())
             .filter(|&index| paged.flags[index].load(Ordering::Acquire) & ON_CARD != 0)
@@ -386,6 +494,13 @@ pub(super) fn touched(at: usize) {
     let Some(paged) = pool(id).filter(|p| index < p.pages()) else {
         return;
     };
+    #[cfg(feature = "diagnostics")]
+    if let Some(observation) = &paged.observation {
+        observation.note(index, access::CPU);
+    }
+    if paged.last_cpu.is_some() {
+        paged.note_cpu_access(id, index, at & !(K64 - 1), crate::host::now_ms().saturating_add(1));
+    }
     if paged.combined.load(Ordering::Relaxed) {
         return;
     }
@@ -414,6 +529,44 @@ pub(crate) fn read_through(at: usize, len: usize) {
     if len < READ || !ACTIVE.load(Ordering::Relaxed) || at >= SPACE.1 {
         return;
     }
+    let now = (access_ranking() != AccessRanking::Off)
+        .then(|| crate::host::now_ms().saturating_add(1));
+    visit_read_pages(at, len, |paged, id, index, view| {
+        if let Some(now) = now {
+            paged.note_cpu_access(id, index, view, now);
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(observation) = &paged.observation {
+            observation.note(index, access::CPU);
+        }
+        if paged.flags[index].load(Ordering::Relaxed) & (ON_CARD | TOUCHED) == ON_CARD {
+            paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel);
+        }
+    });
+}
+
+pub(crate) fn observe_pull(at: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    let diagnostics = access::enabled();
+    #[cfg(not(feature = "diagnostics"))]
+    let diagnostics = false;
+    let ranking = access_ranking() != AccessRanking::Off;
+    if !(diagnostics || ranking) || !ACTIVE.load(Ordering::Relaxed) || len == 0 || at >= SPACE.1 {
+        return;
+    }
+    let now = ranking.then(|| crate::host::now_ms().saturating_add(1));
+    visit_read_pages(at, len, |paged, id, index, view| {
+        if let Some(now) = now {
+            paged.note_cpu_access(id, index, view, now);
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(observation) = &paged.observation {
+            observation.note(index, access::CPU);
+        }
+    });
+}
+
+fn visit_read_pages(at: usize, len: usize, mut visit: impl FnMut(&Paged, usize, usize, usize)) {
     let end = at.saturating_add(len).min(SPACE.1);
     let mut held: Option<(usize, Arc<Paged>)> = None;
     for page in at >> 16..end.div_ceil(K64) {
@@ -426,9 +579,7 @@ pub(crate) fn read_through(at: usize, len: usize) {
         let Some((_, paged)) = held.as_ref().filter(|(_, p)| index < p.pages()) else {
             continue;
         };
-        if paged.flags[index].load(Ordering::Relaxed) & (ON_CARD | TOUCHED) == ON_CARD {
-            paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel);
-        }
+        visit(paged, id, index, page << 16);
     }
 }
 
@@ -456,29 +607,8 @@ fn strike(paged: &Paged, index: usize) {
     count(STRUCK, 1);
 }
 
-struct Move {
-    id: usize,
-    index: usize,
-    weight: u8,
-}
-
-fn runs(mut moves: Vec<Move>, most: usize) -> Vec<(usize, usize, usize)> {
-    if most == 0 {
-        return Vec::new();
-    }
-    if moves.len() > most {
-        moves.sort_unstable_by(|a, b| b.weight.cmp(&a.weight));
-        moves.truncate(most);
-    }
-    moves.sort_unstable_by_key(|m| (m.id, m.index));
-    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
-    for m in moves {
-        match runs.last_mut() {
-            Some((id, first, n)) if *id == m.id && *first + *n == m.index && *n < RUN => *n += 1,
-            _ => runs.push((m.id, m.index, 1)),
-        }
-    }
-    runs
+fn runs(moves: Vec<Move>, most: usize) -> Vec<(usize, usize, usize)> {
+    residency_ranking::select_runs(&moves, most, RUN)
 }
 
 fn pressure_budget_on() -> bool {
@@ -494,14 +624,28 @@ fn govern() {
     let mut ticks = 0u64;
     let mut budget = most();
     let mut pressure = PressureController::default();
+    let mode = access_ranking();
+    let mut study = (mode == AccessRanking::Shadow).then(shadow::Study::default);
+    tracing::info!(?mode, "physical page promotion ranking");
     loop {
         std::thread::sleep(TICK);
         ticks += 1;
-        tick(ticks, &mut budget, &mut pressure);
+        tick(ticks, &mut budget, &mut pressure, study.as_mut());
+        if let Some(study) = &mut study {
+            study.finish_windows(crate::host::now_ms().saturating_add(1));
+            if ticks.is_multiple_of(25) {
+                study.report();
+            }
+        }
     }
 }
 
-fn tick(ticks: u64, budget: &mut usize, pressure: &mut PressureController) {
+fn tick(
+    ticks: u64,
+    budget: &mut usize,
+    pressure: &mut PressureController,
+    study: Option<&mut shadow::Study>,
+) {
     let pools = POOLS.read().unwrap_or_else(|e| e.into_inner()).clone();
     let active = || {
         pools
@@ -556,6 +700,10 @@ fn tick(ticks: u64, budget: &mut usize, pressure: &mut PressureController) {
         }
     }
     for (paged, index) in warm {
+        #[cfg(feature = "diagnostics")]
+        if let Some(observation) = &paged.observation {
+            observation.note(index, access::GPU_HINT);
+        }
         paged.age[index].store(0, Ordering::Relaxed);
         let h = paged.hits[index].load(Ordering::Relaxed);
         paged.hits[index].store(h.saturating_add(1), Ordering::Relaxed);
@@ -791,6 +939,7 @@ fn tick(ticks: u64, budget: &mut usize, pressure: &mut PressureController) {
             &mut remaining,
         ) * K64 as u64;
     }
+    let mut shadow_selection = None;
     count(WAITING, up.len() as u64);
     if !pressed && moves() {
         let live = LIVE_VRAM.load(Ordering::Relaxed);
@@ -816,6 +965,37 @@ fn tick(ticks: u64, budget: &mut usize, pressure: &mut PressureController) {
             most += planned(stale, still, false, DOWN_COLD, &mut remaining) as usize;
         }
         COUNTS[HELD_BACK].store(up.len().saturating_sub(most) as u64, Ordering::Relaxed);
+        let mode = access_ranking();
+        let limit = most.min(remaining);
+        if up.len() > limit && limit != 0 && mode != AccessRanking::Off {
+            let now = crate::host::now_ms().saturating_add(1);
+            let mut cached: Option<(usize, &[AtomicU64])> = None;
+            let last_cpu_of = |id: usize, index: usize| -> u64 {
+                if cached.as_ref().is_none_or(|&(cid, _)| cid != id) {
+                    cached = by_id(id)
+                        .and_then(|p| p.last_cpu.as_deref())
+                        .map(|last| (id, last));
+                }
+                cached
+                    .and_then(|(_, last)| last.get(index))
+                    .map_or(0, |a| a.load(Ordering::Relaxed))
+            };
+            if mode == AccessRanking::On {
+                residency_ranking::apply_promotion_weights(&mut up, now, last_cpu_of);
+            } else {
+                let started = Instant::now();
+                let original = residency_ranking::select_runs(&up, limit, RUN);
+                let ranked = residency_ranking::select_ranked_runs(&up, limit, RUN, now, last_cpu_of);
+                let (would_promote, would_defer) = residency_ranking::diff_run_counts(&original, &ranked);
+                tracing::debug!(
+                    would_promote,
+                    would_defer,
+                    plan_us = started.elapsed().as_micros() as u64,
+                    "physical page promotion ranking shadow"
+                );
+                shadow_selection = Some(ranked);
+            }
+        }
         let warm = planned(up, most, true, UP, &mut remaining) as usize;
         if texture_pressed && remaining != 0 {
             cold.retain(|m| {
@@ -872,6 +1052,19 @@ fn tick(ticks: u64, budget: &mut usize, pressure: &mut PressureController) {
             }
         }
     }
+    let mut events = study.as_ref().map(|_| {
+        let warm_runs = plan
+            .iter()
+            .filter(|(_, _, what)| *what == UP && shadow_selection.is_some())
+            .map(|(runs, _, _)| runs.len())
+            .sum();
+        let planned_pages = plan
+            .iter()
+            .flat_map(|(runs, _, _)| runs)
+            .map(|run| run.2)
+            .sum();
+        shadow::Events::new(warm_runs, planned_pages)
+    });
     let mut moved = 0u64;
     let pass_ms = crate::host::now_ms() + 1;
     let moving = lazy::moving();
@@ -885,11 +1078,23 @@ fn tick(ticks: u64, budget: &mut usize, pressure: &mut PressureController) {
             }
             moved += n as u64;
             count(what, n as u64);
+            if what == UP
+                && shadow_selection.is_some()
+                && let Some(events) = &mut events
+            {
+                events.warm_runs.push((id, first, n));
+            }
             for index in first..first + n {
                 if card {
                     paged.promoted[index].store(pass_ms, Ordering::Relaxed);
                 } else {
-                    returned(paged, index, pass_ms, what == DOWN_TOUCHED);
+                    returned(
+                        &paged.promoted[index],
+                        (id, index),
+                        pass_ms,
+                        what == DOWN_TOUCHED,
+                        events.as_mut(),
+                    );
                     if what == DOWN_TOUCHED {
                         strike(paged, index);
                     }
@@ -900,7 +1105,13 @@ fn tick(ticks: u64, budget: &mut usize, pressure: &mut PressureController) {
                     paged.flags[index].fetch_and(!RETIRED, Ordering::AcqRel);
                     if touched_by_processor(paged, index) && place(paged, index, 1, false, true) {
                         count(DOWN_TOUCHED, 1);
-                        returned(paged, index, pass_ms, true);
+                        returned(
+                            &paged.promoted[index],
+                            (id, index),
+                            pass_ms,
+                            true,
+                            events.as_mut(),
+                        );
                         strike(paged, index);
                     }
                 }
@@ -934,12 +1145,24 @@ fn tick(ticks: u64, budget: &mut usize, pressure: &mut PressureController) {
     if adaptive() {
         *budget = next_budget(*budget, most(), move_us, interval_us);
     }
+    if let (Some(study), Some(events)) = (study, events) {
+        study.observe(pass_ms, shadow_selection, events);
+    }
 }
 
-fn returned(paged: &Paged, index: usize, now_ms: u64, touched: bool) {
-    let at = paged.promoted[index].swap(0, Ordering::Relaxed);
+fn returned(
+    promoted: &AtomicU64,
+    page: (usize, usize),
+    now_ms: u64,
+    touched: bool,
+    events: Option<&mut shadow::Events>,
+) {
+    let at = promoted.swap(0, Ordering::Relaxed);
     if touched && at != 0 && now_ms - at <= QUICK_MS {
         count(QUICK_RETURN, 1);
+        if let Some(events) = events {
+            events.quick.push((at, page));
+        }
     }
 }
 
@@ -991,7 +1214,38 @@ fn cold_yield_pages(
 
 #[cfg(test)]
 mod tests {
+    use super::residency_ranking::promotion_weight;
     use super::*;
+
+    #[test]
+    fn only_a_first_cpu_demotion_within_two_seconds_enters_the_shadow_sample() {
+        let stamp = AtomicU64::new(100);
+        let mut events = shadow::Events::new(0, 4);
+        for (page, now, cpu) in [
+            (0, 100, true),
+            (1, 2100, true),
+            (2, 2101, true),
+            (3, 150, false),
+        ] {
+            stamp.store(100, Ordering::Relaxed);
+            returned(&stamp, (1, page), now, cpu, Some(&mut events));
+            returned(&stamp, (1, page), now, true, Some(&mut events));
+        }
+        assert_eq!(events.quick, vec![(100, (1, 0)), (100, (1, 1))]);
+    }
+
+    #[test]
+    fn cpu_evidence_lowers_priority_then_expires() {
+        for hits in 0..=u8::MAX {
+            assert_eq!(promotion_weight(hits, 50, 0), hits);
+            assert_eq!(promotion_weight(hits, 1500, 1000), hits.saturating_sub(4));
+            assert_eq!(promotion_weight(hits, 2000, 1000), hits.saturating_sub(2));
+            assert_eq!(promotion_weight(hits, 3500, 1000), hits.saturating_sub(1));
+            assert_eq!(promotion_weight(hits, 6000, 1000), hits);
+        }
+        assert_eq!(promotion_weight(7, 6000, 5900), 3);
+        assert!(promotion_weight(7, 1100, 1000) < promotion_weight(6, 1100, 0));
+    }
 
     #[test]
     fn movement_budget_keeps_priority_before_joining_adjacent_pages() {
@@ -1233,6 +1487,10 @@ pub(super) fn line() -> Option<String> {
         }
         if paged.pages() >= 64 {
             tracing::info!(id, w_crowd, w_noview, w_settled, w_quiet, "warm pages left in RAM");
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(observation) = &paged.observation {
+            observation.report(id, false);
         }
         pages += paged.pages();
         card += on;
