@@ -122,54 +122,35 @@ impl AddressKey for (u64, u32, i32) {
     }
 }
 
-/// The first address band has direct 16 MiB partitions. Other bands are
+/// Two adjacent bands have direct 16 MiB partitions. Other bands are
 /// keyed by their full address so distant addresses cannot share a table.
 const BLOCK_SHIFT: u32 = 24;
 const SHARDS: usize = 16;
+const DIRECT_SHARDS: usize = SHARDS * 2;
 const BAND_SHIFT: u32 = BLOCK_SHIFT + SHARDS.trailing_zeros();
-const MASK_WORDS: usize = SHARDS.div_ceil(u64::BITS as usize);
 
-fn shard_at(address: u64) -> usize {
-    ((address >> BLOCK_SHIFT) as usize) & (SHARDS - 1)
-}
-
-fn shard_mask(spans: &Spans) -> [u64; MASK_WORDS] {
-    let mut mask = [0; MASK_WORDS];
+fn direct_mask(base: u64, spans: &Spans) -> u64 {
+    let end = base.saturating_add(((DIRECT_SHARDS as u64) << BLOCK_SHIFT) - 1);
+    let mut mask = 0;
     for &(lo, hi) in spans.as_slice() {
-        if lo >= hi {
+        if lo >= hi || hi <= base || lo > end {
             continue;
         }
-        let count = ((hi - 1) >> BLOCK_SHIFT) - (lo >> BLOCK_SHIFT) + 1;
-        if count >= SHARDS as u64 {
-            mask.fill(u64::MAX);
-            if SHARDS % 64 != 0 {
-                mask[MASK_WORDS - 1] = u64::MAX >> (64 - SHARDS % 64);
-            }
-            return mask;
-        }
-        let mut start = shard_at(lo);
-        let mut left = count as usize;
-        while left > 0 {
-            let bit = start % 64;
-            let take = left.min(64 - bit).min(SHARDS - start);
-            mask[start / 64] |= (u64::MAX >> (64 - take)) << bit;
-            start = (start + take) & (SHARDS - 1);
-            left -= take;
-        }
+        let first = (lo.max(base) - base) >> BLOCK_SHIFT;
+        let last = ((hi - 1).min(end) - base) >> BLOCK_SHIFT;
+        mask |= (u64::MAX >> (63 - (last - first))) << first;
     }
     mask
 }
 
-fn shards_in(mask: [u64; MASK_WORDS]) -> impl Iterator<Item = usize> {
-    mask.into_iter().enumerate().flat_map(|(word, mut bits)| {
-        std::iter::from_fn(move || {
-            if bits == 0 {
-                return None;
-            }
-            let bit = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            Some(word * 64 + bit)
-        })
+fn shards_in(mut mask: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        if mask == 0 {
+            return None;
+        }
+        let bit = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        Some(bit)
     })
 }
 
@@ -244,26 +225,27 @@ const MAX_FLATTEN_KEYS: usize = 1024;
 const LAYOUT_SAMPLE: usize = 384;
 
 fn concentrated<K: AddressKey, V>(map: &HashMap<K, V>) -> bool {
-    // Sample all keys already held by this small flat table. Counting
-    // distinct stripes is enough to reject sparse scatter. Matching
-    // stripes can collide, which affects only this performance decision.
-    const WORDS: usize = 8;
-    let mut bands = [0u64; WORDS];
+    // Stop as soon as the sample exceeds the permitted number of distinct
+    // bands. The bounded set avoids allocation during layout selection.
+    let mut bands = [0u64; LAYOUT_SAMPLE / 8];
+    let mut len = 0;
     for key in map.keys() {
-        let stripe = (key.address() >> BAND_SHIFT) as usize & (WORDS * 64 - 1);
-        bands[stripe / 64] |= 1 << (stripe % 64);
+        let band = key.address() >> BAND_SHIFT;
+        if let Err(at) = bands[..len].binary_search(&band) {
+            if len == bands.len() {
+                return false;
+            }
+            bands.copy_within(at..len, at + 1);
+            bands[at] = band;
+            len += 1;
+        }
     }
-    let occupied = bands
-        .iter()
-        .map(|word| word.count_ones() as usize)
-        .sum::<usize>();
-    occupied <= map.len() / 8
+    true
 }
 
 struct Partitions<K, V> {
-    home: u64,
-    direct: [Shard<K, V>; SHARDS],
-    next: Shard<K, V>,
+    base: u64,
+    direct: [Shard<K, V>; DIRECT_SHARDS],
     overflow: Overflow<K, V>,
 }
 
@@ -351,57 +333,51 @@ impl<K: AddressKey, V> Overflow<K, V> {
 
 impl<K: AddressKey, V> Partitions<K, V> {
     fn new(home: u64) -> Self {
+        let base = home << BAND_SHIFT;
         Self {
-            home,
+            base,
             direct: std::array::from_fn(|slot| {
-                let first = (home << BAND_SHIFT) | ((slot as u64) << BLOCK_SHIFT);
+                let first = base.saturating_add((slot as u64) << BLOCK_SHIFT);
                 Shard {
                     map: HashMap::new(),
                     first,
                     last: first | ((1 << BLOCK_SHIFT) - 1),
                 }
             }),
-            next: Shard::new(),
             overflow: Overflow::new(),
         }
     }
 
-    fn is_home(&self, address: u64) -> bool {
-        self.home == address >> BAND_SHIFT
+    fn direct_at(&self, address: u64) -> Option<usize> {
+        let slot = address.checked_sub(self.base)? >> BLOCK_SHIFT;
+        (slot < DIRECT_SHARDS as u64).then_some(slot as usize)
     }
 
     fn shard(&self, address: u64) -> Option<&Shard<K, V>> {
-        let band = address >> BAND_SHIFT;
-        match band {
-            band if band == self.home => Some(&self.direct[shard_at(address)]),
-            band if band == self.home + 1 => Some(&self.next),
-            _ => self.overflow.shard(address),
+        if let Some(slot) = self.direct_at(address) {
+            Some(&self.direct[slot])
+        } else {
+            self.overflow.shard(address)
         }
     }
 
     fn shard_mut(&mut self, address: u64) -> Option<&mut Shard<K, V>> {
-        let band = address >> BAND_SHIFT;
-        match band {
-            band if band == self.home => Some(&mut self.direct[shard_at(address)]),
-            band if band == self.home + 1 => Some(&mut self.next),
-            _ => self.overflow.shard_mut(address),
+        if let Some(slot) = self.direct_at(address) {
+            Some(&mut self.direct[slot])
+        } else {
+            self.overflow.shard_mut(address)
         }
     }
 
     fn insert(&mut self, key: K, value: V) -> (Option<V>, bool) {
-        let address = key.address();
-        let band = address >> BAND_SHIFT;
-        match band {
-            band if band == self.home => {
-                (self.direct[shard_at(address)].map.insert(key, value), false)
+        if let Some(slot) = self.direct_at(key.address()) {
+            let map = &mut self.direct[slot].map;
+            if slot >= SHARDS && map.capacity() == 0 {
+                map.reserve(256);
             }
-            band if band == self.home + 1 => {
-                if self.next.map.capacity() == 0 {
-                    self.next.map.reserve(256);
-                }
-                (self.next.insert(key, value), false)
-            }
-            _ => self.overflow.insert(key, value),
+            (map.insert(key, value), false)
+        } else {
+            self.overflow.insert(key, value)
         }
     }
 
@@ -415,26 +391,14 @@ impl<K: AddressKey, V> Partitions<K, V> {
         };
         let mut map = std::mem::take(&mut spill.map);
         map.reserve(count - map.len());
-        for shard in self
-            .direct
-            .iter_mut()
-            .chain(std::iter::once(&mut self.next))
-        {
+        for shard in &mut self.direct {
             map.extend(shard.map.drain());
         }
         Some(map)
     }
 
-    fn direct_overlaps(&self, spans: &Spans) -> bool {
-        let lo = self.home << BAND_SHIFT;
-        spans.overlaps(lo, lo | ((1 << BAND_SHIFT) - 1))
-    }
-
     fn iter(&self) -> impl Iterator<Item = &Shard<K, V>> {
-        self.direct
-            .iter()
-            .chain(std::iter::once(&self.next))
-            .chain(self.overflow.iter())
+        self.direct.iter().chain(self.overflow.iter())
     }
 
     fn keys_in(&self, (lo, hi): Span) -> Vec<K> {
@@ -449,13 +413,8 @@ impl<K: AddressKey, V> Partitions<K, V> {
         }
         let mut keys = Vec::new();
         let spans = Spans::One((lo, hi));
-        if self.direct_overlaps(&spans) {
-            for slot in shards_in(shard_mask(&spans)) {
-                keys.extend(self.direct[slot].map.keys().copied().filter(inside));
-            }
-        }
-        if lo <= self.next.last && self.next.first < hi {
-            keys.extend(self.next.map.keys().copied().filter(inside));
+        for slot in shards_in(direct_mask(self.base, &spans)) {
+            keys.extend(self.direct[slot].map.keys().copied().filter(inside));
         }
         let first = lo >> BAND_SHIFT;
         let last = (hi - 1) >> BAND_SHIFT;
@@ -485,12 +444,9 @@ impl<K: AddressKey, V> Partitions<K, V> {
 
     fn invalidate(&mut self, spans: &Spans, mut removed: impl FnMut(u64, &V, Span)) -> usize {
         let mut count = 0;
-        if self.direct_overlaps(spans) {
-            for slot in shards_in(shard_mask(spans)) {
-                count += self.direct[slot].invalidate(spans, &mut removed);
-            }
+        for slot in shards_in(direct_mask(self.base, spans)) {
+            count += self.direct[slot].invalidate(spans, &mut removed);
         }
-        count += self.next.invalidate(spans, &mut removed);
         let bands_by_address = match &mut self.overflow {
             Overflow::Learning(shard) | Overflow::Flat(shard) => {
                 return count + shard.invalidate(spans, &mut removed);
@@ -600,13 +556,13 @@ impl<K: AddressKey, V> AddressMap<K, V> {
     pub(super) fn remove(&mut self, key: &K) -> Option<V> {
         match &mut self.0 {
             Layout::Flat(map) | Layout::Learning(map) => map.remove(key),
-            Layout::Partitioned(parts) if parts.is_home(key.address()) => {
-                parts.direct[shard_at(key.address())].map.remove(key)
+            Layout::Partitioned(parts) => {
+                if let Some(slot) = parts.direct_at(key.address()) {
+                    parts.direct[slot].map.remove(key)
+                } else {
+                    parts.overflow.remove(key)
+                }
             }
-            Layout::Partitioned(parts) if key.address() >> BAND_SHIFT == parts.home + 1 => {
-                parts.next.map.remove(key)
-            }
-            Layout::Partitioned(parts) => parts.overflow.remove(key),
         }
     }
 
@@ -1071,6 +1027,31 @@ mod tests {
         assert_eq!(map.len(), 2);
         assert_eq!(map.get(&0), Some(&0));
         assert_eq!(map.get(&u64::MAX), Some(&u64::MAX));
+    }
+
+    #[test]
+    fn direct_window_at_top_of_address_space_does_not_wrap() {
+        let home = u64::MAX >> BAND_SHIFT;
+        let mut map = AddressMap(Layout::Partitioned(Box::new(Partitions::new(home))));
+        for key in [0, u64::MAX - 1, u64::MAX] {
+            map.insert(key, key);
+        }
+        assert_eq!(
+            map.invalidate(&Spans::One((u64::MAX - 1, u64::MAX)), |_, _, _| {}),
+            1
+        );
+        assert_eq!(map.get(&0), Some(&0));
+        assert_eq!(map.get(&u64::MAX), Some(&u64::MAX));
+    }
+
+    #[test]
+    fn distant_bands_with_matching_low_bits_still_count_as_dispersed() {
+        let mut map = AddressMap::new(true);
+        for n in 0..LAYOUT_SAMPLE as u64 {
+            let key = n << (BAND_SHIFT + 9);
+            map.insert(key, key);
+        }
+        assert!(matches!(map.0, Layout::Flat(_)));
     }
 
     #[test]
