@@ -36,6 +36,21 @@ impl Spans {
         }
     }
 
+    fn from_notices(notices: &[Span]) -> Self {
+        let mut valid = notices.iter().copied().filter(|&(lo, hi)| lo < hi);
+        let Some((mut lo, mut hi)) = valid.next() else {
+            return Self::Joined(Vec::new());
+        };
+        for (next_lo, next_hi) in valid {
+            if hi < next_lo || next_hi < lo {
+                return Self::joined(notices.to_vec());
+            }
+            lo = lo.min(next_lo);
+            hi = hi.max(next_hi);
+        }
+        Self::One((lo, hi))
+    }
+
     pub(super) fn containing(&self, address: u64) -> Option<Span> {
         match self {
             &Self::One((lo, hi)) => (lo <= address && address < hi).then_some((lo, hi)),
@@ -349,10 +364,16 @@ impl Gate {
             return false;
         }
         let mut ranges = self.ranges.lock().unwrap_or_else(|e| e.into_inner());
-        let claimed = self
-            .state
-            .compare_exchange(0, PENDING, Ordering::AcqRel, Ordering::Acquire);
-        if !matches!(claimed, Ok(0) | Err(PENDING)) {
+        let can_append = if ranges.is_empty() {
+            self.state
+                .compare_exchange(0, PENDING, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        } else {
+            // The first notice already announced this batch. The mutex
+            // orders appending with the flush even if an entrant is waiting.
+            self.state.load(Ordering::Relaxed) == PENDING
+        };
+        if !can_append {
             return false;
         }
         // A waiter may now register, but the queue mutex keeps it from
@@ -362,9 +383,12 @@ impl Gate {
     }
 
     pub(super) fn flush(&self, apply: impl FnOnce(Spans, &[Span])) {
-        if self.state.load(Ordering::Acquire) & PENDING == 0 {
-            return;
+        if self.state.load(Ordering::Acquire) & PENDING != 0 {
+            self.flush_pending(apply);
         }
+    }
+
+    fn flush_pending(&self, apply: impl FnOnce(Spans, &[Span])) {
         let mut ranges = self.ranges.lock().unwrap_or_else(|e| e.into_inner());
         if ranges.is_empty() {
             return;
@@ -379,11 +403,7 @@ impl Gate {
         }
         let _clear = Clear(&self.state);
         let mut original = std::mem::take(&mut *ranges);
-        let spans = match original.as_slice() {
-            &[one] => Spans::One(one),
-            _ => Spans::joined(original.clone()),
-        };
-        apply(spans, &original);
+        apply(Spans::from_notices(&original), &original);
         original.clear();
         *ranges = original;
     }
@@ -392,7 +412,7 @@ impl Gate {
         let state = self.state.fetch_add(1, Ordering::AcqRel);
         let active = Activity(self);
         if state & PENDING != 0 {
-            self.flush(apply);
+            self.flush_pending(apply);
         }
         active
     }
