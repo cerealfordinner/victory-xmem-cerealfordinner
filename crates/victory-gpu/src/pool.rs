@@ -1715,6 +1715,12 @@ pub(crate) unsafe fn texture_with_growth(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
+    // A block is a heap aligned to 64 KiB, and a piece's place in it is only
+    // as aligned as that: a texture wanting more (a multisampled one wants
+    // 4 MiB) would be misplaced. None comes here (the one caller sends only
+    // single-sampled ones, and the heaps take no render targets); if one
+    // ever does, this says so in a debug build.
+    debug_assert!(info.Alignment <= 64 << 10, "a texture aligned past a block's 64 KiB: {}", info.Alignment);
     let (taken, dropped) = lock(&TEXTURES).take_piece(
         info.SizeInBytes,
         info.Alignment.max(1),
