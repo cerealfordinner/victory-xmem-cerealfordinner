@@ -44,7 +44,7 @@ impl Spans {
         }
     }
 
-    fn as_slice(&self) -> &[Span] {
+    pub(super) fn as_slice(&self) -> &[Span] {
         match self {
             Self::One(span) => std::slice::from_ref(span),
             Self::Joined(spans) => spans,
@@ -179,21 +179,50 @@ impl<K: AddressKey, V> AddressMap<K, V> {
         };
         let mut candidates = Vec::new();
         let before = self.map.len();
+        // A sparse range avoids inspecting unrelated slots. With many
+        // victims, one sequential pass beats removing every key separately.
+        let mut sparse_left = (before / 16).max(64);
         for &(lo, hi) in spans.as_slice() {
             if lo >= hi {
                 continue;
             }
-            candidates.extend(keys.range(K::first(lo)..K::first(hi)).copied());
+            candidates.extend(
+                keys.range(K::first(lo)..K::first(hi))
+                    .take(sparse_left + 1)
+                    .copied(),
+            );
+            if candidates.len() > sparse_left {
+                self.invalidate_dense(spans, removed);
+                break;
+            }
+            sparse_left -= candidates.len();
             for key in candidates.drain(..) {
-                if let Some(value) = self.map.remove(&key) {
-                    keys.remove(&key);
-                    removed(key.address(), &value, (lo, hi));
-                } else {
-                    unreachable!("RT address index out of sync");
-                }
+                let value = self.map.remove(&key).expect("RT address index out of sync");
+                keys.remove(&key);
+                removed(key.address(), &value, (lo, hi));
             }
         }
         before - self.map.len()
+    }
+
+    fn invalidate_dense(&mut self, spans: &Spans, removed: impl FnMut(u64, &V, Span)) {
+        // If a retirement callback unwinds, fall back to hash-only lookups
+        // on this table. Never retain a possibly stale address index.
+        let mut keys = self
+            .keys
+            .take()
+            .expect("dense RT eviction requires an address index");
+        invalidate(&mut self.map, spans, |key| key.address(), removed);
+        match *spans {
+            Spans::One((lo, hi)) if keys.first().is_some_and(|key| lo <= key.address()) => {
+                keys = keys.split_off(&K::first(hi));
+            }
+            Spans::One((lo, hi)) if keys.last().is_some_and(|key| key.address() < hi) => {
+                keys.split_off(&K::first(lo));
+            }
+            _ => keys.retain(|key| spans.containing(key.address()).is_none()),
+        }
+        self.keys = Some(keys);
     }
 }
 
@@ -352,5 +381,41 @@ mod tests {
         flips.insert((3, 0, false), 0);
         flips.insert((3, 0, true), 1);
         assert_eq!(flips.keys_in((3, 4)), [(3, 0, false), (3, 0, true)]);
+    }
+
+    #[test]
+    fn dense_eviction_leaves_the_index_ready_for_later_sparse_frees() {
+        let ranges = [
+            vec![(0, 900)],
+            vec![(500, 1400)],
+            vec![(250, 850)],
+            vec![(20, 40), (150, 500)],
+        ];
+        for ranges in ranges {
+            let mut scanned = AddressMap::new(false);
+            let mut indexed = AddressMap::new(true);
+            for key in 0..1024 {
+                scanned.insert(key, key);
+                indexed.insert(key, key);
+            }
+            for spans in [
+                Spans::joined(ranges),
+                Spans::One((2, 4)),
+                Spans::One((995, 1000)),
+            ] {
+                let mut a = Vec::new();
+                let mut b = Vec::new();
+                assert_eq!(
+                    scanned.invalidate(&spans, |va, _, _| a.push(va)),
+                    indexed.invalidate(&spans, |va, _, _| b.push(va)),
+                );
+                a.sort_unstable();
+                b.sort_unstable();
+                assert_eq!(a, b);
+                assert_eq!(indexed.map, scanned.map);
+                let expected: BTreeSet<_> = scanned.keys_in((0, 1024)).into_iter().collect();
+                assert_eq!(indexed.keys.as_ref().unwrap(), &expected);
+            }
+        }
     }
 }
