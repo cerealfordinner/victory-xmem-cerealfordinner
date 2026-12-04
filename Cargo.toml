@@ -82,12 +82,11 @@ inherits = "release"
 lto = false
 codegen-units = 16
 
-# Profiling build: release codegen with full debug info and frame pointers so
-# `perf record -g` / flamegraph can unwind Wine frames (see docs/perf-log.md).
-# Kept in its own folder so it does not evict the plain release build.
+# Profiling build: release codegen with full debug info so `perf record -g` /
+# flamegraph can symbolize Wine frames (see docs/perf-log.md). Kept in its own
+# folder so it does not evict the plain release build.
 [profile.prof]
 inherits = "release"
 debug = true
-force-frame-pointers = true
 
 
