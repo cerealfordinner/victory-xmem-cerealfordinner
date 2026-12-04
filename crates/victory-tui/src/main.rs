@@ -37,6 +37,11 @@ fn main() -> Result<()> {
 
 fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<()> {
     loop {
+        // Re-detect environment state each frame so the dashboard cards stay
+        // current (e.g. setup finishing, build producing victory.exe, a run
+        // ending) without needing to press F5.
+        let _ = app.refresh_status();
+
         // Check whether a spawned command has finished and update state.
         app.poll_command();
 
