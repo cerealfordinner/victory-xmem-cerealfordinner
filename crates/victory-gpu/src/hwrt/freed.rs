@@ -5,6 +5,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(super) type Span = (u64, u64);
 
+/// RT free optimizations are enabled unless explicitly disabled.
+pub(super) fn enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|value| value != "0")
+}
+
 /// Half-open ranges. Keep the one-range case allocation-free.
 #[derive(Clone)]
 pub(super) enum Spans {
@@ -601,7 +606,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
         self.iter().map(|(_, value)| value)
     }
 
-    pub(super) fn visit(&self, mut entry: impl FnMut(&K, &V)) {
+    pub(super) fn visit<'a>(&'a self, mut entry: impl FnMut(&'a K, &'a V)) {
         match &self.0 {
             Layout::Flat(map) | Layout::Learning(map) => {
                 for (key, value) in map {
@@ -749,6 +754,14 @@ impl Drop for Activity<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_optimizations_are_on_unless_explicitly_disabled() {
+        use std::ffi::OsStr;
+        assert!(enabled(None));
+        assert!(enabled(Some(OsStr::new("1"))));
+        assert!(!enabled(Some(OsStr::new("0"))));
+    }
 
     #[test]
     fn joined_eviction_matches_single_spans_on_randomized_registries() {

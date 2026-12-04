@@ -7013,12 +7013,12 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
 
 fn gathered_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| requested() && crate::switch::on("VICTORY_HW_RT_FREED_GATHERED"))
+    *ON.get_or_init(|| requested() && freed::enabled(std::env::var_os("VICTORY_HW_RT_FREED_GATHERED").as_deref()))
 }
 
 fn freed_index_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| requested() && crate::switch::on("VICTORY_HW_RT_FREED_INDEX"))
+    *ON.get_or_init(|| requested() && freed::enabled(std::env::var_os("VICTORY_HW_RT_FREED_INDEX").as_deref()))
 }
 
 static FREES: freed::Gate = freed::Gate::new();
