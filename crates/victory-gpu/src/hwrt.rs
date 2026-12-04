@@ -3083,10 +3083,13 @@ static NOT_DONE: AtomicU64 = AtomicU64::new(0);
 /// Remap tables written again within the same submission when a duplicate
 /// list appears (`same_sub_conflict`); earlier executions' args are preserved.
 static REMAP_REWRITTEN: AtomicU64 = AtomicU64::new(0);
-/// Remap snapshot diagnostics: 0 hits, 1 misses, 2 copied bytes, 3 new upload
-/// buffer allocations, 4 retained table bytes (live + cached + spare + retired),
-/// 5 spare pool takes, 6 microseconds in `write_table`.
-static REMAP_DIAG: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// Remap snapshot diagnostics:
+/// 0 hits, 1 misses, 2 copied bytes, 3 new upload buffer allocations,
+/// 4 retained table bytes (live + cached + spare + retired), 5 spare pool takes,
+/// 6 microseconds in `write_table`, 7 indirect arg writes, 8 indirect arg skips,
+/// 9 waited prior submissions, 10 same-submission duplicate list conflicts,
+/// 11 unexpected in-flight prior reuse violations, 12 upload allocation failures.
+static REMAP_DIAG: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
 /// A queue of our own for the empty build a new host TLAS gets before
 /// anything can name it; waited for.
@@ -3911,17 +3914,30 @@ pub(crate) fn report_line(frames: f64) {
     }
     let hits = REMAP_DIAG[0].load(Ordering::Relaxed);
     let misses = REMAP_DIAG[1].load(Ordering::Relaxed);
-    if hits + misses > 0 {
-        tracing::info!(
-            "hardware RT remap table: {} snapshot hits, {} misses ({} MB copied), {} upload allocations ({} pool reuses), {:.1} MB retained (live+cached+spare+retired), {} ms in write_table",
+    let ooms = REMAP_DIAG[12].load(Ordering::Relaxed);
+    let prior_in_flight = REMAP_DIAG[11].load(Ordering::Relaxed);
+    if hits + misses + ooms + prior_in_flight > 0 {
+        let diag_line = format!(
+            "hardware RT remap table: {} snapshot hits, {} misses ({} MB copied), {} upload allocations ({} pool reuses, {} OOMs), {:.1} MB retained (live+cached+spare+retired), {} arg writes ({} skipped, {} waited, {} same-sub conflicts, {} in-flight violations), {} ms in write_table",
             hits,
             misses,
             REMAP_DIAG[2].load(Ordering::Relaxed) >> 20,
             REMAP_DIAG[3].load(Ordering::Relaxed),
             REMAP_DIAG[5].load(Ordering::Relaxed),
+            ooms,
             REMAP_DIAG[4].load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0),
+            REMAP_DIAG[7].load(Ordering::Relaxed),
+            REMAP_DIAG[8].load(Ordering::Relaxed),
+            REMAP_DIAG[9].load(Ordering::Relaxed),
+            REMAP_DIAG[10].load(Ordering::Relaxed),
+            prior_in_flight,
             REMAP_DIAG[6].load(Ordering::Relaxed) / 1000,
         );
+        if prior_in_flight > 0 || ooms > 0 {
+            tracing::error!("{diag_line}");
+        } else {
+            tracing::info!("{diag_line}");
+        }
     }
 }
 
@@ -5354,23 +5370,29 @@ impl HwRtManager {
             }
         };
         let Some(use_table) = use_table else {
+            REMAP_DIAG[12].fetch_add(1, Ordering::Relaxed);
             // Preserve `BlasRefs` for whatever table `args` still names after OOM.
             let preserved = cell.0.lock().unwrap_or_else(|e| e.into_inner()).current_refs();
             REMAP_DIAG[6].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             return preserved;
         };
-        // (Inside the submission: the newest number begun is its own.)
+        // Ownership invariant: production title lists enter the card solely via
+        // `HostList::detach` into a single submission (`list.rs` / `queue/behind.rs`),
+        // own this `RemapCell` (`hwrt.rs`), and clear it in `HostList::reset` only after
+        // completion. Thus reusing `cell` while an earlier submission is still in flight
+        // should be unreachable; waiting here would hold submission + `deferred` +
+        // `ledger` + `cell` locks against the relay (`read_backs` takes `deferred` before
+        // advancing `FINISHED`). Inside the active submission, `number` is its own.
         let (number, finished) = crate::host::submissions();
         let mut run = cell.0.lock().unwrap_or_else(|e| e.into_inner());
-        let out = run.bind(
+        let out = run.bind_no_wait(
             use_table,
             number,
             finished,
-            crate::host::wait_submission,
             |gpu_va, mask| unsafe {
                 // SAFETY: `args` is the remap's `REMAP_ARGS` bytes of upload
-                // memory, kept while this list is active; `bind` already waited
-                // for any prior in-flight execution referencing these args.
+                // memory, kept while this list is active and not yet completed
+                // in a prior submission (`bind_no_wait` guards `self.number`).
                 args.0.cast::<u64>().write_unaligned(gpu_va);
                 args.0.add(8).cast::<u32>().write_unaligned(mask);
             },
@@ -5378,8 +5400,27 @@ impl HwRtManager {
             retire,
             retire,
         );
+        if out.args_written {
+            REMAP_DIAG[7].fetch_add(1, Ordering::Relaxed);
+        } else if !out.same_sub_conflict && !out.prior_in_flight {
+            REMAP_DIAG[8].fetch_add(1, Ordering::Relaxed);
+        }
+        if out.waited_prior {
+            REMAP_DIAG[9].fetch_add(1, Ordering::Relaxed);
+        }
         if out.same_sub_conflict {
+            REMAP_DIAG[10].fetch_add(1, Ordering::Relaxed);
             REMAP_REWRITTEN.fetch_add(1, Ordering::Relaxed);
+        }
+        if out.prior_in_flight {
+            REMAP_DIAG[11].fetch_add(1, Ordering::Relaxed);
+            NOT_DONE.fetch_add(1, Ordering::Relaxed);
+            static IN_FLIGHT_SAID: AtomicU64 = AtomicU64::new(0);
+            if IN_FLIGHT_SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                tracing::error!(
+                    "hwrt: remap list reused while earlier submission is still in flight (submission={number}, finished={finished}); preserved prior args/refs"
+                );
+            }
         }
         REMAP_DIAG[6].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         Some(out.refs)

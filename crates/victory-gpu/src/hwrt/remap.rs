@@ -334,11 +334,10 @@ impl<P, R> TableCache<P, R> {
 /// Outcome of binding a remap table lease onto a list's `RemapRun`.
 pub(super) struct BindOutcome<R> {
     pub(super) refs: Arc<R>,
-    #[allow(dead_code)]
     pub(super) args_written: bool,
-    #[allow(dead_code)]
     pub(super) waited_prior: bool,
     pub(super) same_sub_conflict: bool,
+    pub(super) prior_in_flight: bool,
 }
 
 /// Per-list remap binding state across executions.
@@ -370,26 +369,118 @@ impl<P, R> RemapRun<P, R> {
         }
     }
 
-    /// Safely binds `use_table` onto this list's indirect argument storage:
+    /// Safely binds `use_table` onto this list's indirect argument storage,
+    /// using an explicit `wait_prior` callback when needed (benchmark/test mode).
     /// - Re-executing the same immutable snapshot skips waiting and arg writes.
-    /// - Re-executing with a different table while an earlier submission (`< number`)
-    ///   is still in flight (`> finished`) waits for that prior submission *before*
-    ///   overwriting `args`.
     /// - Duplicate occurrence of the same list within the *same* submission
     ///   (`self.number == number`) preserves `args` and its earlier BLAS refs,
     ///   retiring the unused lease cleanly and setting `same_sub_conflict`.
-    #[allow(clippy::too_many_arguments)]
+    /// - Re-executing with a different table while an earlier submission (`< number`)
+    ///   is still in flight (`> finished`) invokes `wait_prior` *before* writing `args`.
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(super) fn bind(
         &mut self,
         use_table: RemapUse<P, R>,
         number: u64,
         finished: u64,
-        mut wait_prior: impl FnMut(u64),
+        wait_prior: impl FnMut(u64),
+        write_args: impl FnMut(u64, u32),
+        retire_piece: impl FnMut(P),
+        retire_snapshot: impl FnMut(Arc<Snapshot<P, R>>),
+        retire_refs: impl FnMut(Arc<R>),
+    ) -> BindOutcome<R> {
+        self.bind_impl(
+            use_table,
+            number,
+            finished,
+            Some(wait_prior),
+            write_args,
+            retire_piece,
+            retire_snapshot,
+            retire_refs,
+        )
+    }
+
+    /// Production binding entry point: does **not** wait under submission,
+    /// `deferred`, `ledger`, and `cell` locks (which would deadlock with the
+    /// relay taking `deferred` before updating `FINISHED`). Debug builds assert
+    /// against unexpected in-flight prior submission reuse; release builds keep
+    /// live arguments and their prior BLAS refs intact, retire the unused new
+    /// table, and report `prior_in_flight = true`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bind_no_wait(
+        &mut self,
+        use_table: RemapUse<P, R>,
+        number: u64,
+        finished: u64,
+        write_args: impl FnMut(u64, u32),
+        retire_piece: impl FnMut(P),
+        retire_snapshot: impl FnMut(Arc<Snapshot<P, R>>),
+        retire_refs: impl FnMut(Arc<R>),
+    ) -> BindOutcome<R> {
+        let out = self.bind_no_wait_inner(
+            use_table,
+            number,
+            finished,
+            write_args,
+            retire_piece,
+            retire_snapshot,
+            retire_refs,
+        );
+        debug_assert!(
+            !out.prior_in_flight,
+            "RemapRun::bind_no_wait reused while prior submission {} is still in flight (current={}, finished={})",
+            self.number, number, finished
+        );
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_no_wait_inner(
+        &mut self,
+        use_table: RemapUse<P, R>,
+        number: u64,
+        finished: u64,
+        write_args: impl FnMut(u64, u32),
+        retire_piece: impl FnMut(P),
+        retire_snapshot: impl FnMut(Arc<Snapshot<P, R>>),
+        retire_refs: impl FnMut(Arc<R>),
+    ) -> BindOutcome<R> {
+        self.bind_impl(
+            use_table,
+            number,
+            finished,
+            None::<fn(u64)>,
+            write_args,
+            retire_piece,
+            retire_snapshot,
+            retire_refs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_impl(
+        &mut self,
+        use_table: RemapUse<P, R>,
+        number: u64,
+        finished: u64,
+        mut wait_prior: Option<impl FnMut(u64)>,
         mut write_args: impl FnMut(u64, u32),
         mut retire_piece: impl FnMut(P),
         mut retire_snapshot: impl FnMut(Arc<Snapshot<P, R>>),
         mut retire_refs: impl FnMut(Arc<R>),
     ) -> BindOutcome<R> {
+        let retire_unused = |unused: RemapUse<P, R>,
+                             ret_piece: &mut dyn FnMut(P),
+                             ret_snap: &mut dyn FnMut(Arc<Snapshot<P, R>>),
+                             ret_refs: &mut dyn FnMut(Arc<R>)| match unused {
+            RemapUse::Shared(snap) => ret_snap(snap),
+            RemapUse::Owned { piece, refs, .. } => {
+                ret_piece(piece);
+                ret_refs(refs);
+            }
+        };
+
         let same_shared = matches!(
             (&use_table, &self.snapshot),
             (RemapUse::Shared(new_snap), Some(old_snap))
@@ -405,6 +496,7 @@ impl<P, R> RemapRun<P, R> {
                 args_written: false,
                 waited_prior: false,
                 same_sub_conflict: false,
+                prior_in_flight: false,
             };
         }
 
@@ -414,25 +506,41 @@ impl<P, R> RemapRun<P, R> {
             && self.number == number
             && let Some(refs) = self.current_refs()
         {
-            match use_table {
-                RemapUse::Shared(snap) => retire_snapshot(snap),
-                RemapUse::Owned { piece, refs, .. } => {
-                    retire_piece(piece);
-                    retire_refs(refs);
-                }
-            }
+            retire_unused(
+                use_table,
+                &mut retire_piece,
+                &mut retire_snapshot,
+                &mut retire_refs,
+            );
             return BindOutcome {
                 refs,
                 args_written: false,
                 waited_prior: false,
                 same_sub_conflict: true,
+                prior_in_flight: false,
             };
         }
 
         let mut waited_prior = false;
         if self.number != 0 && self.number < number && self.number > finished {
-            wait_prior(self.number);
-            waited_prior = true;
+            if let Some(ref mut wait) = wait_prior {
+                wait(self.number);
+                waited_prior = true;
+            } else if let Some(refs) = self.current_refs() {
+                retire_unused(
+                    use_table,
+                    &mut retire_piece,
+                    &mut retire_snapshot,
+                    &mut retire_refs,
+                );
+                return BindOutcome {
+                    refs,
+                    args_written: false,
+                    waited_prior: false,
+                    same_sub_conflict: false,
+                    prior_in_flight: true,
+                };
+            }
         }
 
         match use_table {
@@ -453,6 +561,7 @@ impl<P, R> RemapRun<P, R> {
                     args_written: true,
                     waited_prior,
                     same_sub_conflict: false,
+                    prior_in_flight: false,
                 }
             }
             RemapUse::Owned {
@@ -477,6 +586,7 @@ impl<P, R> RemapRun<P, R> {
                     args_written: true,
                     waited_prior,
                     same_sub_conflict: false,
+                    prior_in_flight: false,
                 }
             }
         }
@@ -1045,5 +1155,174 @@ mod tests {
             .unwrap();
         assert_eq!(cache.snapshot_bytes(), 0);
         drop(used);
+    }
+
+    #[test]
+    fn bind_no_wait_inner_preserves_in_flight_args_refs_and_retires_unused_table() {
+        let pool = MockPool::new();
+        let mut cache = TableCache::default();
+        let mut run = RemapRun::default();
+
+        let use1 = cache
+            .prepare_remap(
+                1,
+                true,
+                |b| {
+                    b.extend_from_slice(&[(0x1000, 0xA000)]);
+                    (vec![(0x1000, 0xA000)], 0)
+                },
+                |named, src| MockRefs {
+                    held_blases: named.iter().map(|&i| src[i].1).collect(),
+                },
+                |e| Some(pool.alloc_and_write(e)),
+                |r| pool.retire_refs(1, r),
+                |s| pool.retire_snap(1, s),
+            )
+            .unwrap();
+        let mut arg_va = 0u64;
+        let mut arg_mask = 0u32;
+        let out1 = run.bind_no_wait(
+            use1,
+            10,
+            9,
+            |va, mask| {
+                arg_va = va;
+                arg_mask = mask;
+            },
+            |p| pool.retire_piece(10, p),
+            |s| pool.retire_snap(10, s),
+            |r| pool.retire_refs(10, r),
+        );
+        assert!(out1.args_written);
+        assert!(!out1.prior_in_flight);
+        let first_va = arg_va;
+        let first_mask = arg_mask;
+
+        // Shared new snapshot while submission 10 is still in flight (finished = 9 < 10 < 11).
+        let use2_shared = cache
+            .prepare_remap(
+                2,
+                true,
+                |b| {
+                    b.extend_from_slice(&[(0x1000, 0xA000), (0x2000, 0xB000)]);
+                    (vec![(0x1000, 0xA000), (0x2000, 0xB000)], 0)
+                },
+                |named, src| MockRefs {
+                    held_blases: named.iter().map(|&i| src[i].1).collect(),
+                },
+                |e| Some(pool.alloc_and_write(e)),
+                |r| pool.retire_refs(2, r),
+                |s| pool.retire_snap(2, s),
+            )
+            .unwrap();
+        let out2 = run.bind_no_wait_inner(
+            use2_shared,
+            11,
+            9,
+            |va, mask| {
+                arg_va = va;
+                arg_mask = mask;
+            },
+            |p| pool.retire_piece(11, p),
+            |s| pool.retire_snap(11, s),
+            |r| pool.retire_refs(11, r),
+        );
+        assert!(out2.prior_in_flight);
+        assert!(!out2.args_written);
+        assert!(!out2.same_sub_conflict);
+        assert!(!out2.waited_prior);
+        assert_eq!((arg_va, arg_mask), (first_va, first_mask));
+        assert_eq!(out2.refs.held_blases, vec![0xA000]);
+
+        // Owned new table while submission 10 is still in flight must also be cleanly retired.
+        let use3_owned = cache
+            .prepare_remap(
+                3,
+                false,
+                |b| {
+                    b.extend_from_slice(&[(0x3000, 0xC000)]);
+                    (vec![(0x3000, 0xC000)], 0)
+                },
+                |named, src| MockRefs {
+                    held_blases: named.iter().map(|&i| src[i].1).collect(),
+                },
+                |e| Some(pool.alloc_and_write(e)),
+                |r| pool.retire_refs(3, r),
+                |s| pool.retire_snap(3, s),
+            )
+            .unwrap();
+        let out3 = run.bind_no_wait_inner(
+            use3_owned,
+            12,
+            9,
+            |va, mask| {
+                arg_va = va;
+                arg_mask = mask;
+            },
+            |p| pool.retire_piece(12, p),
+            |s| pool.retire_snap(12, s),
+            |r| pool.retire_refs(12, r),
+        );
+        assert!(out3.prior_in_flight);
+        assert!(!out3.args_written);
+        assert_eq!((arg_va, arg_mask), (first_va, first_mask));
+        assert_eq!(out3.refs.held_blases, vec![0xA000]);
+
+        drop(cache);
+        drop(run);
+        drop(out1);
+        drop(out2);
+        drop(out3);
+        pool.bury(10_000);
+        let inner = pool.inner.lock().unwrap();
+        assert!(inner.retired.is_empty());
+        assert_eq!(
+            inner.spare.len(),
+            inner.live_buffers,
+            "every allocated buffer must return to the pool with no leaks"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "still in flight")]
+    fn bind_no_wait_panics_in_debug_on_in_flight_prior_reuse() {
+        let pool = MockPool::new();
+        let mut cache = TableCache::default();
+        let mut run = RemapRun::default();
+
+        let use1 = cache
+            .prepare_remap(
+                1,
+                true,
+                |b| {
+                    b.extend_from_slice(&[(0x1000, 0xA000)]);
+                    (vec![(0x1000, 0xA000)], 0)
+                },
+                |named, src| MockRefs {
+                    held_blases: named.iter().map(|&i| src[i].1).collect(),
+                },
+                |e| Some(pool.alloc_and_write(e)),
+                |r| pool.retire_refs(1, r),
+                |s| pool.retire_snap(1, s),
+            )
+            .unwrap();
+        let _ = run.bind_no_wait(use1, 10, 9, |_, _| {}, |_| {}, |_| {}, |_| {});
+        let use2 = cache
+            .prepare_remap(
+                2,
+                true,
+                |b| {
+                    b.extend_from_slice(&[(0x2000, 0xB000)]);
+                    (vec![(0x2000, 0xB000)], 0)
+                },
+                |named, src| MockRefs {
+                    held_blases: named.iter().map(|&i| src[i].1).collect(),
+                },
+                |e| Some(pool.alloc_and_write(e)),
+                |r| pool.retire_refs(2, r),
+                |s| pool.retire_snap(2, s),
+            )
+            .unwrap();
+        let _ = run.bind_no_wait(use2, 11, 9, |_, _| {}, |_| {}, |_| {}, |_| {});
     }
 }

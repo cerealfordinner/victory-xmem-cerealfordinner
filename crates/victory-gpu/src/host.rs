@@ -359,16 +359,6 @@ pub(crate) fn submissions() -> (u64, u64) {
     )
 }
 
-/// Waits until submission `target` (already sent before the one currently
-/// being prepared) has finished on the card. Safe to call while holding the
-/// submission lock (`relay_wait` does not wait for the current submission).
-pub(crate) fn wait_submission(target: u64) {
-    if target == 0 || FINISHED.load(Ordering::Acquire) >= target {
-        return;
-    }
-    relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= target);
-}
-
 /// Drops `object` once every submission begun by now, or in the line, has
 /// finished, and [`BURY_LAG`] more.
 pub(crate) fn retire<T: 'static>(object: T) {
