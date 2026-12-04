@@ -574,6 +574,8 @@ impl<'a> Lower<'a> {
             &args,
         );
         self.s.flags |= flags::INT64;
+        let k4 = self.s.m.i32(4);
+        let triangle = self.s.m.cmp(c, pred::IULT, kind, k4);
         let yes = self.s.m.bin(c, Bin::And, triangle, there);
         let missing_triangle = self.s.m.cmp(c, pred::NE, triangle, yes);
         card_result(&mut self.s, c, missing_triangle, found)
