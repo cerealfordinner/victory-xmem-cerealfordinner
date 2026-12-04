@@ -122,12 +122,12 @@ impl AddressKey for (u64, u32, i32) {
     }
 }
 
-/// The first address band has direct 4 MiB partitions. Other bands are
+/// The first address band has direct 16 MiB partitions. Other bands are
 /// keyed by their full address so distant addresses cannot share a table.
-const BLOCK_SHIFT: u32 = 22;
-const SHARDS: usize = 64;
+const BLOCK_SHIFT: u32 = 24;
+const SHARDS: usize = 16;
 const BAND_SHIFT: u32 = BLOCK_SHIFT + SHARDS.trailing_zeros();
-const MASK_WORDS: usize = SHARDS / u64::BITS as usize;
+const MASK_WORDS: usize = SHARDS.div_ceil(u64::BITS as usize);
 
 fn shard_at(address: u64) -> usize {
     ((address >> BLOCK_SHIFT) as usize) & (SHARDS - 1)
@@ -141,13 +141,17 @@ fn shard_mask(spans: &Spans) -> [u64; MASK_WORDS] {
         }
         let count = ((hi - 1) >> BLOCK_SHIFT) - (lo >> BLOCK_SHIFT) + 1;
         if count >= SHARDS as u64 {
-            return [u64::MAX; MASK_WORDS];
+            mask.fill(u64::MAX);
+            if SHARDS % 64 != 0 {
+                mask[MASK_WORDS - 1] = u64::MAX >> (64 - SHARDS % 64);
+            }
+            return mask;
         }
         let mut start = shard_at(lo);
         let mut left = count as usize;
         while left > 0 {
             let bit = start % 64;
-            let take = left.min(64 - bit);
+            let take = left.min(64 - bit).min(SHARDS - start);
             mask[start / 64] |= (u64::MAX >> (64 - take)) << bit;
             start = (start + take) & (SHARDS - 1);
             left -= take;
@@ -236,7 +240,25 @@ enum Layout<K, V> {
 // Choose a layout before enough entries accumulate to make moving them
 // expensive. Addresses that start out dispersed stay in one hash table.
 const LEARN_KEYS: usize = 12;
-const MAX_FLATTEN_KEYS: usize = 512;
+const MAX_FLATTEN_KEYS: usize = 1024;
+const LAYOUT_SAMPLE: usize = 384;
+
+fn concentrated<K: AddressKey, V>(map: &HashMap<K, V>) -> bool {
+    // Sample all keys already held by this small flat table. Counting
+    // distinct stripes is enough to reject sparse scatter. Matching
+    // stripes can collide, which affects only this performance decision.
+    const WORDS: usize = 8;
+    let mut bands = [0u64; WORDS];
+    for key in map.keys() {
+        let stripe = (key.address() >> BAND_SHIFT) as usize & (WORDS * 64 - 1);
+        bands[stripe / 64] |= 1 << (stripe % 64);
+    }
+    let occupied = bands
+        .iter()
+        .map(|word| word.count_ones() as usize)
+        .sum::<usize>();
+    occupied <= map.len() / 8
+}
 
 struct Partitions<K, V> {
     home: u64,
@@ -548,20 +570,27 @@ impl<K: AddressKey, V> AddressMap<K, V> {
                 old
             }
             Layout::Learning(map) => {
-                let band = key.address() >> BAND_SHIFT;
-                let dispersed = map
-                    .keys()
-                    .next()
-                    .is_some_and(|first| first.address() >> BAND_SHIFT != band);
                 let old = map.insert(key, value);
-                if dispersed {
-                    self.0 = Layout::Flat(std::mem::take(map));
-                } else if map.len() >= LEARN_KEYS {
-                    let mut parts = Box::new(Partitions::new(band));
-                    for (key, value) in map.drain() {
-                        let _ = parts.insert(key, value);
+                if map.len() == LAYOUT_SAMPLE {
+                    if concentrated(map) {
+                        let home = map
+                            .keys()
+                            .map(|key| key.address() >> BAND_SHIFT)
+                            .min()
+                            .expect("nonempty layout sample");
+                        let mut parts = Box::new(Partitions::new(home));
+                        // Migrate a sample in address order so a dense
+                        // overflow band is recognized even if the original
+                        // hash traversal would have interleaved bands.
+                        let mut entries: Vec<_> = map.drain().collect();
+                        entries.sort_unstable_by_key(|(key, _)| key.address());
+                        for (key, value) in entries {
+                            let _ = parts.insert(key, value);
+                        }
+                        self.0 = Layout::Partitioned(parts);
+                    } else {
+                        self.0 = Layout::Flat(std::mem::take(map));
                     }
-                    self.0 = Layout::Partitioned(parts);
                 }
                 old
             }
@@ -1071,13 +1100,13 @@ mod tests {
     fn layout_learning_preserves_values_and_rejects_dispersed_addresses() {
         let mut clustered = AddressMap::new(true);
         let mut scattered = AddressMap::new(true);
-        for n in 0..LEARN_KEYS as u64 {
+        for n in 0..LAYOUT_SAMPLE as u64 {
             assert_eq!(clustered.insert(n * 256, n), None);
             assert_eq!(scattered.insert(n << BAND_SHIFT, n), None);
         }
         assert!(matches!(clustered.0, Layout::Partitioned(_)));
         assert!(matches!(scattered.0, Layout::Flat(_)));
-        for n in 0..LEARN_KEYS as u64 {
+        for n in 0..LAYOUT_SAMPLE as u64 {
             assert_eq!(clustered.get(&(n * 256)), Some(&n));
             assert_eq!(scattered.get(&(n << BAND_SHIFT)), Some(&n));
         }
@@ -1111,7 +1140,7 @@ mod tests {
     #[test]
     fn a_small_table_flattens_when_growth_becomes_dispersed() {
         let mut map = AddressMap::new(true);
-        for key in 0..LEARN_KEYS as u64 {
+        for key in 0..LAYOUT_SAMPLE as u64 {
             map.insert(key, key);
         }
         for key in [2 << BAND_SHIFT, 3 << BAND_SHIFT] {
@@ -1126,7 +1155,7 @@ mod tests {
         seen.sort_unstable();
         assert!(
             seen.into_iter()
-                .eq((0..LEARN_KEYS as u64).chain([2 << BAND_SHIFT, 3 << BAND_SHIFT]))
+                .eq((0..LAYOUT_SAMPLE as u64).chain([2 << BAND_SHIFT, 3 << BAND_SHIFT]))
         );
     }
 }
