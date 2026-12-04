@@ -231,6 +231,7 @@ enum Layout<K, V> {
 // Choose a layout before enough entries accumulate to make moving them
 // expensive. Addresses that start out dispersed stay in one hash table.
 const LEARN_KEYS: usize = 12;
+const MAX_FLATTEN_KEYS: usize = 512;
 
 struct Partitions<K, V> {
     home: u64,
@@ -264,14 +265,17 @@ impl<K: AddressKey, V> Overflow<K, V> {
         }
     }
 
-    fn insert(&mut self, key: K, value: V) -> Option<V> {
+    fn insert(&mut self, key: K, value: V) -> (Option<V>, bool) {
         let band = key.address() >> BAND_SHIFT;
         match self {
-            Self::Flat(shard) => shard.insert(key, value),
-            Self::Bands(bands) => bands
-                .entry(band)
-                .or_insert_with(Shard::new)
-                .insert(key, value),
+            Self::Flat(shard) => (shard.insert(key, value), false),
+            Self::Bands(bands) => (
+                bands
+                    .entry(band)
+                    .or_insert_with(Shard::new)
+                    .insert(key, value),
+                false,
+            ),
             Self::Learning(shard) => {
                 let dispersed = shard
                     .map
@@ -287,7 +291,7 @@ impl<K: AddressKey, V> Overflow<K, V> {
                         std::mem::replace(shard, Shard::new()),
                     )]));
                 }
-                old
+                (old, dispersed)
             }
         }
     }
@@ -322,7 +326,14 @@ impl<K: AddressKey, V> Partitions<K, V> {
     fn new(home: u64) -> Self {
         Self {
             home,
-            direct: std::array::from_fn(|_| Shard::new()),
+            direct: std::array::from_fn(|slot| {
+                let first = (home << BAND_SHIFT) | ((slot as u64) << BLOCK_SHIFT);
+                Shard {
+                    map: HashMap::new(),
+                    first,
+                    last: first | ((1 << BLOCK_SHIFT) - 1),
+                }
+            }),
             next: Shard::new(),
             overflow: Overflow::new(),
         }
@@ -350,19 +361,41 @@ impl<K: AddressKey, V> Partitions<K, V> {
         }
     }
 
-    fn insert(&mut self, key: K, value: V) -> Option<V> {
+    fn insert(&mut self, key: K, value: V) -> (Option<V>, bool) {
         let address = key.address();
         let band = address >> BAND_SHIFT;
         match band {
-            band if band == self.home => self.direct[shard_at(address)].insert(key, value),
+            band if band == self.home => {
+                (self.direct[shard_at(address)].map.insert(key, value), false)
+            }
             band if band == self.home + 1 => {
                 if self.next.map.capacity() == 0 {
                     self.next.map.reserve(256);
                 }
-                self.next.insert(key, value)
+                (self.next.insert(key, value), false)
             }
             _ => self.overflow.insert(key, value),
         }
+    }
+
+    fn flatten_early(&mut self) -> Option<HashMap<K, V>> {
+        let count = self.iter().map(|shard| shard.map.len()).sum::<usize>();
+        if count > MAX_FLATTEN_KEYS {
+            return None;
+        }
+        let Overflow::Flat(spill) = &mut self.overflow else {
+            return None;
+        };
+        let mut map = std::mem::take(&mut spill.map);
+        map.reserve(count - map.len());
+        for shard in self
+            .direct
+            .iter_mut()
+            .chain(std::iter::once(&mut self.next))
+        {
+            map.extend(shard.map.drain());
+        }
+        Some(map)
     }
 
     fn direct_overlaps(&self, spans: &Spans) -> bool {
@@ -502,7 +535,13 @@ impl<K: AddressKey, V> AddressMap<K, V> {
     pub(super) fn insert(&mut self, key: K, value: V) -> Option<V> {
         match &mut self.0 {
             Layout::Flat(map) => map.insert(key, value),
-            Layout::Partitioned(parts) => parts.insert(key, value),
+            Layout::Partitioned(parts) => {
+                let (old, dispersed) = parts.insert(key, value);
+                if dispersed && let Some(map) = parts.flatten_early() {
+                    self.0 = Layout::Flat(map);
+                }
+                old
+            }
             Layout::Learning(map) => {
                 let band = key.address() >> BAND_SHIFT;
                 let dispersed = map
@@ -515,7 +554,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
                 } else if map.len() >= LEARN_KEYS {
                     let mut parts = Box::new(Partitions::new(band));
                     for (key, value) in map.drain() {
-                        parts.insert(key, value);
+                        let _ = parts.insert(key, value);
                     }
                     self.0 = Layout::Partitioned(parts);
                 }
@@ -560,6 +599,23 @@ impl<K: AddressKey, V> AddressMap<K, V> {
 
     pub(super) fn values(&self) -> impl Iterator<Item = &V> {
         self.iter().map(|(_, value)| value)
+    }
+
+    pub(super) fn visit(&self, mut entry: impl FnMut(&K, &V)) {
+        match &self.0 {
+            Layout::Flat(map) | Layout::Learning(map) => {
+                for (key, value) in map {
+                    entry(key, value);
+                }
+            }
+            Layout::Partitioned(parts) => {
+                for shard in parts.iter() {
+                    for (key, value) in &shard.map {
+                        entry(key, value);
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn keys_in(&self, (lo, hi): Span) -> Vec<K> {
@@ -1017,7 +1073,7 @@ mod tests {
     #[test]
     fn dispersed_overflow_stays_flat_after_home_promotion() {
         let mut map = AddressMap::new(true);
-        for key in 0..LEARN_KEYS as u64 {
+        for key in 0..(MAX_FLATTEN_KEYS as u64 + 1) {
             map.insert(key, key);
         }
         for band in 2..16 {
@@ -1037,5 +1093,27 @@ mod tests {
         );
         assert_eq!(map.get(&(2 << BAND_SHIFT)), Some(&(2 << BAND_SHIFT)));
         assert_eq!(map.get(&(9 << BAND_SHIFT)), Some(&(9 << BAND_SHIFT)));
+    }
+
+    #[test]
+    fn a_small_table_flattens_when_growth_becomes_dispersed() {
+        let mut map = AddressMap::new(true);
+        for key in 0..LEARN_KEYS as u64 {
+            map.insert(key, key);
+        }
+        for key in [2 << BAND_SHIFT, 3 << BAND_SHIFT] {
+            map.insert(key, key);
+        }
+        assert!(matches!(map.0, Layout::Flat(_)));
+        let mut seen = Vec::new();
+        map.visit(|&key, &value| {
+            assert_eq!(key, value);
+            seen.push(key);
+        });
+        seen.sort_unstable();
+        assert!(
+            seen.into_iter()
+                .eq((0..LEARN_KEYS as u64).chain([2 << BAND_SHIFT, 3 << BAND_SHIFT]))
+        );
     }
 }

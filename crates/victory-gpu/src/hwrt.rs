@@ -2740,6 +2740,7 @@ impl<T: Clone> Ledger<T> {
     }
 
     /// The console BLASes and their host ones, as they stand.
+    #[cfg(test)]
     fn blases(&self) -> impl Iterator<Item = (u64, &T)> {
         self.map.iter().filter(|(_, p)| p.blas).map(|(&va, p)| (va, &p.host))
     }
@@ -4963,18 +4964,18 @@ impl HwRtManager {
         DEMOTE_SCANNED.store(now, Ordering::Relaxed);
         let mut left = [(0u64, 0u64); UNCAPTURED + 1];
         let mut idle = Vec::new();
-        for (&va, e) in registry.iter() {
+        registry.visit(|&va, e| {
             let host = &e.host;
             let updatable = e.made.as_ref().is_some_and(|m| m.base_flags & FLAG_ALLOW_UPDATE != 0);
-            let Some(mem) = host.mem().filter(|_| host.kind == AsKind::Blas && updatable) else { continue };
+            let Some(mem) = host.mem().filter(|_| host.kind == AsKind::Blas && updatable) else { return };
             let used = host.used();
             if now.saturating_sub(used) < demote_after(host.demotions.load(Ordering::Relaxed)) {
-                continue;
+                return;
             }
             let i = match demote_verdict(host.serial, e.last_seq, ledger.map.get(&va)) {
                 Demote::Go => {
                     idle.push((va, mem.size, used));
-                    continue;
+                    return;
                 }
                 Demote::Postpone => 0,
                 Demote::NotThere => 1,
@@ -4982,7 +4983,7 @@ impl HwRtManager {
             };
             left[i].0 += 1;
             left[i].1 += mem.size;
-        }
+        });
         let (due, due_bytes) = (idle.len() as u64, idle.iter().map(|i| i.1).sum::<u64>());
         let (mut done, mut done_bytes) = (0u64, 0u64);
         for va in demote_pick(idle, DEMOTE_BYTES) {
@@ -5169,13 +5170,13 @@ impl HwRtManager {
         let mut left = [(0u64, 0u64); MOVE_LEFT];
         let mut due = Vec::new();
         if !marked.is_empty() {
-            for (&va, e) in registry.iter() {
+            registry.visit(|&va, e| {
                 let host = &e.host;
-                let Some(mem) = host.mem().filter(|_| host.kind == AsKind::Blas) else { continue };
+                let Some(mem) = host.mem().filter(|_| host.kind == AsKind::Blas) else { return };
                 let Some(piece) = mem.kept.piece.as_ref().filter(|p| p.lived() == crate::pool::Lived::Long) else {
-                    continue;
+                    return;
                 };
-                let Some(&(_, held)) = marked.iter().find(|m| m.0 == piece.block()) else { continue };
+                let Some(&(_, held)) = marked.iter().find(|m| m.0 == piece.block()) else { return };
                 // (Updatable as the tap knows its last build, or as the
                 // ledger holds it.)
                 let verdict = if e.made.as_ref().is_some_and(|m| m.base_flags & FLAG_ALLOW_UPDATE != 0) {
@@ -5197,7 +5198,7 @@ impl HwRtManager {
                     left[verdict as usize - 1].0 += 1;
                     left[verdict as usize - 1].1 += mem.size;
                 }
-            }
+            });
         }
         let (all, all_bytes) = (due.len() as u64, due.iter().map(|d| d.1).sum::<u64>());
         let (mut done, mut done_bytes) = (0u64, 0u64);
@@ -5350,9 +5351,9 @@ impl HwRtManager {
             // (A BLAS reaches the ledger only through a build or copy whose
             // translation made its buffer: one without is a bug, left out.)
             let mut unmade = 0;
-            for (c_va, host) in ledger.blases() {
-                if c_va != 0 {
-                    match host.mem() {
+            ledger.map.visit(|&c_va, entry| {
+                if entry.blas && c_va != 0 {
+                    match entry.host.mem() {
                         Some(mem) => {
                             live.push((c_va, mem.gpu_va));
                             hosts.push(&mem.kept);
@@ -5360,7 +5361,7 @@ impl HwRtManager {
                         None => unmade += 1,
                     }
                 }
-            }
+            });
             // The table at its load factor of at most a half.
             let cap = ((live.len() + 1024) * 2).next_power_of_two().max(4096) as u32;
             let (entries, named) = table_entries(cap, &live);
