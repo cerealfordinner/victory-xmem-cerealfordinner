@@ -121,7 +121,7 @@ impl AddressKey for (u64, u32, i32) {
 /// Point lookups still hash exactly once. An address range can only touch
 /// the shards named by its blocks, including when the slot numbers wrap.
 const BLOCK_SHIFT: u32 = 20;
-const SHARDS: usize = 1024;
+const SHARDS: usize = 256;
 const MASK_WORDS: usize = SHARDS / u64::BITS as usize;
 
 fn shard_at(address: u64) -> usize {
@@ -175,14 +175,17 @@ struct Shard<K, V> {
 impl<K: AddressKey, V> Shard<K, V> {
     fn insert(&mut self, key: K, value: V) -> Option<V> {
         let address = key.address();
-        if self.map.is_empty() {
-            self.first = address;
-            self.last = address;
-        } else {
-            self.first = self.first.min(address);
-            self.last = self.last.max(address);
+        let previous = self.map.insert(key, value);
+        if previous.is_none() {
+            if self.map.len() == 1 {
+                self.first = address;
+                self.last = address;
+            } else {
+                self.first = self.first.min(address);
+                self.last = self.last.max(address);
+            }
         }
-        self.map.insert(key, value)
+        previous
     }
 
     fn invalidate(&mut self, spans: &Spans, removed: &mut impl FnMut(u64, &V, Span)) -> usize {
@@ -213,21 +216,20 @@ pub(super) struct AddressMap<K, V>(Layout<K, V>);
 
 enum Layout<K, V> {
     Flat(HashMap<K, V>),
-    Sharded(Box<[Shard<K, V>]>),
+    Sharded(Box<[Shard<K, V>; SHARDS]>),
 }
 
 impl<K: AddressKey, V> AddressMap<K, V> {
     pub(super) fn new(indexed: bool) -> Self {
         Self(if indexed {
-            Layout::Sharded(
-                (0..SHARDS)
-                    .map(|_| Shard {
-                        map: HashMap::new(),
-                        first: 0,
-                        last: 0,
-                    })
-                    .collect(),
-            )
+            let shards: Box<[_]> = (0..SHARDS)
+                .map(|_| Shard {
+                    map: HashMap::new(),
+                    first: 0,
+                    last: 0,
+                })
+                .collect();
+            Layout::Sharded(shards.try_into().unwrap_or_else(|_| unreachable!()))
         } else {
             Layout::Flat(HashMap::new())
         })
@@ -273,7 +275,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
     pub(super) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
         let (flat, shards) = match &self.0 {
             Layout::Flat(map) => (Some(map), &[][..]),
-            Layout::Sharded(shards) => (None, shards.as_ref()),
+            Layout::Sharded(shards) => (None, &shards[..]),
         };
         flat.into_iter()
             .flatten()
@@ -291,6 +293,14 @@ impl<K: AddressKey, V> AddressMap<K, V> {
         let inside = |key: &K| lo <= key.address() && key.address() < hi;
         match &self.0 {
             Layout::Flat(map) => map.keys().copied().filter(inside).collect(),
+            Layout::Sharded(shards) if lo >> BLOCK_SHIFT == (hi - 1) >> BLOCK_SHIFT => {
+                let shard = &shards[shard_at(lo)];
+                if lo <= shard.last && shard.first < hi {
+                    shard.map.keys().copied().filter(inside).collect()
+                } else {
+                    Vec::new()
+                }
+            }
             Layout::Sharded(shards) => shards_in(shard_mask(&Spans::One((lo, hi))))
                 .map(|slot| &shards[slot])
                 .filter(|shard| lo <= shard.last && shard.first < hi)
