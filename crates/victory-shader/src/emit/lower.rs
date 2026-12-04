@@ -4979,6 +4979,275 @@ impl<'a> Lower<'a> {
         (h, byte)
     }
 
+    /// The number of the 64 KiB page of the address `lo`, `hi`: its entry in
+    /// the directory ([`Lower::memory_page`]).
+    fn memory_page(&mut self, lo: V, hi: V) -> V {
+        use super::shader::MEMORY_PAGES;
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k16, k8) = (k(self, 16), k(self, 0xFF));
+        let low = self.s.m.bin(c, Bin::LShr, lo, k16);
+        let high = self.s.m.bin(c, Bin::And, hi, k8);
+        let high = self.s.m.bin(c, Bin::Shl, high, k16);
+        let page = self.s.m.bin(c, Bin::Or, low, high);
+        // Inside the directory whatever the address (lanes that do not run
+        // compute one too); its last entry is never filled.
+        let last = k(self, MEMORY_PAGES - 1);
+        let page = self
+            .s
+            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[page, last]);
+        self.s.m.tag(page, Tag::Clamp);
+        page
+    }
+
+    /// The look in the directory for `page` ([`Lower::memory_page`]): the heap
+    /// slot of the view of the copy that holds it, the page's first byte in
+    /// that view, and whether there is a copy. A page without one is noted for
+    /// the host, for lanes that run (`guard`). Goes on in another block.
+    fn memory_entry(&mut self, page: V, guard: Option<V>, store: bool) -> (V, V, V) {
+        use super::shader::{
+            MEMORY_FAULTS, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE,
+        };
+        let c = self.cur;
+        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let k3 = k(self, 3);
+        let at = self.s.m.bin(c, Bin::Shl, page, k3);
+        let directory = self.s.root_srv_handle(SLOT_MEMORY);
+        let (iu, both, align) = (self.s.m.undef(i32t), self.s.m.i8(3), k(self, 4));
+        let entry = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res,
+            139,
+            &[directory, at, iu, both, align],
+        );
+        self.s.m.mark_pure(entry);
+        let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
+        let (number, start) = (self.as_int(copy), self.as_int(start));
+        let zero = k(self, 0);
+        let empty = self.s.m.cmp(c, pred::EQ, number, zero);
+        let mut missing = empty;
+        if let Some(g) = guard {
+            missing = self.s.m.bin(c, Bin::And, missing, g);
+        }
+        let places = k(self, MEMORY_FAULTS - 1);
+        let faults = self.s.root_uav_handle(SLOT_FAULTS);
+        let noting = self.begin_guarded(Some(missing));
+        let c = self.cur;
+        let place = self.s.m.bin(c, Bin::URem, page, places);
+        let one = k(self, 1);
+        let place = self.s.m.bin(c, Bin::Add, place, one);
+        let k2 = k(self, 2);
+        let place = self.s.m.bin(c, Bin::Shl, place, k2);
+        let void = self.s.t.void;
+        let mask = self.s.m.i8(1);
+        self.s.op(
+            c,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[faults, place, iu, page, iu, iu, iu, mask, align],
+        );
+        self.end_guarded(noting, &[]);
+        let c = self.cur;
+        let yes = self.s.m.bool(true);
+        let there = self.s.m.bin(c, Bin::Xor, empty, yes);
+        let copy = if store {
+            self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 37, &[number, zero])
+        } else {
+            let mask = k(self, !MEMORY_READ_ONLY);
+            self.s.m.bin(c, Bin::And, number, mask)
+        };
+        let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
+        let slot = self.s.m.bin(c, Bin::Add, base, copy);
+        (slot, start, there)
+    }
+
+    /// `n` dwords at byte `byte` through the raw view `h`
+    /// ([`Lower::memory_words`]).
+    fn memory_words(&mut self, h: V, byte: V, n: u8) -> Vec<V> {
+        let c = self.cur;
+        let (iu, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let mask = self.s.m.i8((1u8 << n) - 1);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        (0..n)
+            .map(|k| {
+                let x = self.s.m.extract(c, r, u32::from(k));
+                self.as_int(x)
+            })
+            .collect()
+    }
+
+    /// Whether this program's loads by address share their looks in the
+    /// directory. This tree has no near-look sharing, so never.
+    fn memory_shares(&self) -> bool {
+        false
+    }
+
+    /// Whether this program's loads by address take their view by a loop
+    /// over the wave's distinct copies ([`Lower::memory_peel_words`]):
+    /// `VICTORY_MEMORY_PEEL=1` (loads of 2+ dwords) or `=2` (all), in programs
+    /// that walk the title's structures (not the structure builder's).
+    fn memory_peels(&self, n: u8) -> bool {
+        let level = super::memory_peel();
+        (level >= 2 || (level == 1 && n > 1)) && !self.memory_shares() && !crate::spill::is_spilled(self.x.native)
+    }
+
+    /// `n` dwords at byte `byte` of the raw view at heap slot `slot` (which
+    /// differs between lanes), read with one view per distinct slot in the
+    /// wave: each turn takes the wave's smallest slot not yet read (a
+    /// wave-wide minimum, so the view's index is uniform and the view needs
+    /// no per-load waterfall), and the lanes holding it read. The wave
+    /// operations sit where every lane runs (the loop's head and latch), so
+    /// nothing hangs on how lanes reconverge. Goes on in another block.
+    fn memory_peel_words(&mut self, slot: V, byte: V, n: u8, guard: Option<V>) -> Vec<V> {
+        let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
+        let pre = self.cur;
+        let (head, body, latch, exit) =
+            (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        // `VICTORY_MEMORY_UINT4=2`: whether every lane that reads has its
+        // byte on 16, tested once by the whole wave (every lane runs here).
+        let wave_aligned = (n == 4 && super::memory_uint4() == 2).then(|| {
+            let (k15, zero) = (self.s.m.i32(15), self.s.m.i32(0));
+            let low = self.s.m.bin(pre, Bin::And, byte, k15);
+            let aligned = self.s.m.cmp(pre, pred::EQ, low, zero);
+            let ok = match guard {
+                Some(g) => {
+                    let yes = self.s.m.bool(true);
+                    let idle = self.s.m.bin(pre, Bin::Xor, g, yes);
+                    self.s.m.bin(pre, Bin::Or, aligned, idle)
+                }
+                None => aligned,
+            };
+            self.s.op(pre, "waveAllTrue", Attr::NoUnwind, i1t, 114, &[ok])
+        });
+        self.s.m.terminate(pre, Term::Br(head));
+        // Head: the smallest slot of the lanes not done.
+        let done = self.s.m.phi(head, i1t);
+        let olds: Vec<V> = (0..n).map(|_| self.s.m.phi(head, i32t)).collect();
+        let none = self.s.m.i32(u32::MAX);
+        let candidate = self.s.m.select(head, done, none, slot);
+        let (min, unsigned) = (self.s.m.i8(2), self.s.m.i8(1));
+        let turn = self.s.op(head, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[candidate, min, unsigned]);
+        let yes = self.s.m.bool(true);
+        let waiting = self.s.m.bin(head, Bin::Xor, done, yes);
+        let same = self.s.m.cmp(head, pred::EQ, slot, turn);
+        let mine = self.s.m.bin(head, Bin::And, waiting, same);
+        let done_after = self.s.m.bin(head, Bin::Or, done, mine);
+        self.s.m.terminate(head, Term::CondBr(mine, body, latch));
+        // Body: this turn's lanes read through the one view.
+        let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
+        let h = self.s.heap_handle(body, turn, false, (11 | 0x1000 | coherent, 0));
+        self.cur = body;
+        let read = if n == 4 && super::memory_uint4() != 0 {
+            self.memory_uint4_words(turn, h, byte, coherent, wave_aligned)
+        } else {
+            self.memory_words(h, byte, n)
+        };
+        let body_end = self.cur;
+        self.s.m.terminate(body_end, Term::Br(latch));
+        // Latch: go round while any lane is left.
+        let news: Vec<V> = read
+            .iter()
+            .zip(&olds)
+            .map(|(&r, &o)| {
+                let phi = self.s.m.phi(latch, i32t);
+                self.s.m.set_phi(phi, vec![(r, body_end), (o, head)]);
+                phi
+            })
+            .collect();
+        let left = self.s.m.bin(latch, Bin::Xor, done_after, yes);
+        let more = self.s.op(latch, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[left]);
+        self.s.m.terminate(latch, Term::CondBr(more, head, exit));
+        // Lanes whose result is not kept (`guard` false) start done: they
+        // add no turns of their own.
+        let start = match guard {
+            Some(g) => self.s.m.bin(pre, Bin::Xor, g, yes),
+            None => self.s.m.bool(false),
+        };
+        self.s.m.set_phi(done, vec![(start, pre), (done_after, latch)]);
+        let iu = self.s.m.undef(i32t);
+        for (&o, &v) in olds.iter().zip(&news) {
+            self.s.m.set_phi(o, vec![(iu, pre), (v, latch)]);
+        }
+        self.s.flags |= flags::WAVE_OPS;
+        self.cur = exit;
+        news
+    }
+
+    /// [`Lower::memory_peel_words`]' read of four dwords at byte `byte` of the
+    /// copy whose raw view `raw` is at the (uniform) heap slot `slot`, with
+    /// `VICTORY_MEMORY_UINT4=1`: a lane whose byte lies on 16 reads element
+    /// `byte / 16` of the copy's structured view of 16-byte elements
+    /// ([`super::MEMORY_STRUCTURED`] slots on), which the host's translation
+    /// reads as one vector; any other lane reads the raw view. `wave_aligned`
+    /// (`VICTORY_MEMORY_UINT4=2`): the wave's own test, the same for every
+    /// lane, in place of each lane's. Goes on in another block.
+    fn memory_uint4_words(&mut self, slot: V, raw: V, byte: V, coherent: u32, wave_aligned: Option<V>) -> Vec<V> {
+        let i32t = self.s.t.i32;
+        let head = self.cur;
+        let zero = self.s.m.i32(0);
+        let aligned = match wave_aligned {
+            Some(all) => all,
+            None => {
+                let k15 = self.s.m.i32(15);
+                let low = self.s.m.bin(head, Bin::And, byte, k15);
+                self.s.m.cmp(head, pred::EQ, low, zero)
+            }
+        };
+        let (whole, part, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(head, Term::CondBr(aligned, whole, part));
+        // On 16: one element of the structured view.
+        self.cur = whole;
+        let run = self.s.m.i32(super::MEMORY_STRUCTURED);
+        let at = self.s.m.bin(whole, Bin::Add, slot, run);
+        let h = self.s.heap_handle(whole, at, false, (12 | 0x1000 | coherent, 16));
+        let k4 = self.s.m.i32(4);
+        let index = self.s.m.bin(whole, Bin::LShr, byte, k4);
+        let (mask, align) = (self.s.m.i8(0xF), self.s.m.i32(16));
+        let r = self.s.op(
+            whole,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, index, zero, mask, align],
+        );
+        let whole_words: Vec<V> = (0..4)
+            .map(|k| {
+                let x = self.s.m.extract(whole, r, k);
+                self.as_int(x)
+            })
+            .collect();
+        self.s.m.terminate(whole, Term::Br(join));
+        // Anywhere else: the raw view, as without the switch.
+        self.cur = part;
+        let part_words = self.memory_words(raw, byte, 4);
+        let part_end = self.cur;
+        self.s.m.terminate(part_end, Term::Br(join));
+        self.cur = join;
+        whole_words
+            .iter()
+            .zip(&part_words)
+            .map(|(&w, &p)| {
+                let phi = self.s.m.phi(join, i32t);
+                self.s.m.set_phi(phi, vec![(w, whole), (p, part_end)]);
+                phi
+            })
+            .collect()
+    }
+
     /// The title address in the root view `src` is built around, in a program
     /// with a spilled user-data table (`shader.rs` `USER_ROOT_ADDRESS`).
     fn root_address(&mut self, src: &Source) -> Option<(V, V)> {
@@ -5308,6 +5577,19 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
+            if self.memory_peels(n) {
+                let page = self.memory_page(lo, hi);
+                let (slot, start, there) = self.memory_entry(page, guard, false);
+                self.page_there = Some(there);
+                let k64k = self.s.m.i32(0xFFFF);
+                let within = self.s.m.bin(self.cur, Bin::And, lo, k64k);
+                let byte = self.s.m.bin(self.cur, Bin::Add, start, within);
+                let words = self.memory_peel_words(slot, byte, n, guard);
+                for (k, x) in words.into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
+                return Ok(());
+            }
             let (h, byte) = self.memory(lo, hi, guard, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);

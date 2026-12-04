@@ -123,6 +123,10 @@ fn build() -> [u8; 32] {
             "VICTORY_GLASS_DITHER_OFF",
             "VICTORY_GLASS_DIRT_OPACITY",
             "VICTORY_KILL_CONTINUE",
+            // Whether walkers take one uniform view per distinct copy in the wave.
+            "VICTORY_MEMORY_PEEL",
+            // Whether peeled loads of 16 bytes read a structured view of 16-byte elements.
+            "VICTORY_MEMORY_UINT4",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

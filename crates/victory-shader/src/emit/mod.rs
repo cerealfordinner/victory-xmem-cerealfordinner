@@ -203,6 +203,44 @@ pub fn loop_limit() -> u32 {
     })
 }
 
+/// `VICTORY_MEMORY_PEEL=1` (off by default; an experiment): a load by
+/// address in a program that walks the title's structures takes its view in
+/// a loop over the wave's distinct copies, one uniform view each, instead
+/// of one non-uniform view per load (which the AMD back end makes a
+/// waterfall per dword). Part of the translation: the shader cache keys on
+/// it. `1`: loads of two dwords or more; `2`: single dwords too. 0: off.
+pub fn memory_peel() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_MEMORY_PEEL").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
+/// `VICTORY_MEMORY_UINT4=1` (off by default; an experiment, with
+/// [`memory_peel`]): a peeled load of four dwords whose byte lies on 16
+/// reads one element of a structured view of 16-byte elements of the same
+/// copy ([`MEMORY_STRUCTURED`] slots on from its raw view) instead of the raw
+/// view, which the host's translation reads one dword at a time. Part of the
+/// translation: the shader cache keys on it; the host makes the views.
+/// `1`: each lane tests its own byte; `2`: the wave tests all its lanes'
+/// bytes once, before the loop, and reads one way or the other (no branch
+/// between lanes in the loop). 0: off.
+pub fn memory_uint4() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_MEMORY_UINT4").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
+/// With [`memory_uint4`]: how many view-heap slots past a memory copy's raw
+/// view ([`SLOT_MEMORY`]) its structured view of 16-byte elements lies (the
+/// host's run of copy views is twice this long).
+pub const MEMORY_STRUCTURED: u32 = 1 << 12;
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`hw_rt`], for its thread only.

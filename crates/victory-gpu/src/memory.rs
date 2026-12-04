@@ -84,6 +84,10 @@ use crate::shadow::Shadow;
 
 /// Copies that can be numbered (the run of heap slots is one longer).
 const COPIES: u32 = (1 << 12) - 1;
+/// How far a copy's structured view lies past its raw view
+/// (`VICTORY_MEMORY_UINT4`): just past the raw run.
+const STRUCTURED: u32 = victory_shader::emit::MEMORY_STRUCTURED;
+const _: () = assert!(STRUCTURED == COPIES + 1);
 /// A directory page.
 const PAGE: u64 = 1 << 16;
 /// An arena's bytes.
@@ -1826,10 +1830,16 @@ pub(crate) fn ready(
         Some(&run) => run,
         None => {
             // Held for the heap's life: not given back with a list's slots.
-            let base = heap.dynamic(COPIES + 1)?;
+            // `VICTORY_MEMORY_UINT4`: twice as long, the structured views
+            // of 16-byte elements following the raw ones.
+            let uint4 = victory_shader::emit::memory_uint4() != 0;
+            let base = heap.dynamic(if uint4 { 2 * STRUCTURED } else { COPIES + 1 })?;
             // Every slot of the run: a number shows no view of another kind.
             for n in 0..=COPIES {
                 heap.null_raw_uav_at(base + n);
+                if uint4 {
+                    heap.structured_uav_at(base + STRUCTURED + n, None, 16, 0);
+                }
             }
             (base, 0, 0, 0)
         }
@@ -1842,6 +1852,9 @@ pub(crate) fn ready(
             shadow.offset(shadow.span().0),
             len,
         );
+        if victory_shader::emit::memory_uint4() != 0 {
+            heap.structured_uav_at(base + STRUCTURED + 1 + n as u32, Some(&shadow.buffer), 16, len);
+        }
     }
     for (i, (_, buffer)) in m.card_pages.iter().enumerate().skip(card_made) {
         heap.raw_uav_at(base + COPIES - i as u32, buffer, 0, PAGE);
