@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, hash_map::Entry};
+use std::collections::{BTreeMap, HashMap, btree_map, hash_map::Entry};
 use std::hash::Hash;
 use std::ops::Deref;
 use std::sync::Mutex;
@@ -52,6 +52,13 @@ impl Spans {
             Self::Joined(spans) => spans,
         }
     }
+
+    fn overlaps(&self, first: u64, last: u64) -> bool {
+        let spans = self.as_slice();
+        spans
+            .get(spans.partition_point(|&(_, hi)| hi <= first))
+            .is_some_and(|&(lo, _)| lo <= last)
+    }
 }
 
 pub(super) fn invalidate<K, V>(
@@ -73,19 +80,14 @@ pub(super) fn invalidate<K, V>(
     before - map.len()
 }
 
-/// The ordered index sorts by address first. At a range boundary include
-/// every variant of the key, even when its signed suffix is negative.
+/// The ordered index sorts by address first, then any additional key fields.
 pub(super) trait AddressKey: Copy + Ord + Hash {
     fn address(self) -> u64;
-    fn first(address: u64) -> Self;
 }
 
 impl AddressKey for u64 {
     fn address(self) -> u64 {
         self
-    }
-    fn first(address: u64) -> Self {
-        address
     }
 }
 
@@ -93,17 +95,119 @@ impl AddressKey for (u64, u32, bool) {
     fn address(self) -> u64 {
         self.0
     }
-    fn first(address: u64) -> Self {
-        (address, 0, false)
-    }
 }
 
 impl AddressKey for (u64, u32, i32) {
     fn address(self) -> u64 {
         self.0
     }
-    fn first(address: u64) -> Self {
-        (address, 0, i32::MIN)
+}
+
+/// Address blocks bound the amount of key data shifted by most mutations.
+/// An isolated address costs one ordered entry and no separate allocation.
+const BLOCK_SHIFT: u32 = 20;
+
+enum Bucket<K> {
+    Single(K),
+    Many(Vec<K>),
+}
+
+impl<K: AddressKey> Bucket<K> {
+    fn keys(&self) -> &[K] {
+        match self {
+            Self::Single(key) => std::slice::from_ref(key),
+            Self::Many(keys) => keys,
+        }
+    }
+
+    fn insert(&mut self, key: K) {
+        match self {
+            Self::Single(first) => {
+                let pair = if *first < key {
+                    [*first, key]
+                } else {
+                    [key, *first]
+                };
+                *self = Self::Many(pair.to_vec());
+            }
+            Self::Many(keys) if keys.last().is_some_and(|&last| last < key) => keys.push(key),
+            Self::Many(keys) => keys.insert(keys.partition_point(|&other| other < key), key),
+        }
+    }
+
+    fn remove(&mut self, key: &K) -> bool {
+        match self {
+            Self::Single(only) => {
+                debug_assert!(*only == *key);
+                true
+            }
+            Self::Many(keys) => {
+                let at = keys
+                    .binary_search(key)
+                    .expect("RT address index out of sync");
+                keys.remove(at);
+                keys.is_empty()
+            }
+        }
+    }
+}
+
+struct AddressIndex<K> {
+    blocks: BTreeMap<u64, Bucket<K>>,
+}
+
+impl<K: AddressKey> AddressIndex<K> {
+    fn new() -> Self {
+        Self {
+            blocks: BTreeMap::new(),
+        }
+    }
+
+    fn insert(&mut self, key: K) {
+        match self.blocks.entry(key.address() >> BLOCK_SHIFT) {
+            btree_map::Entry::Vacant(slot) => {
+                slot.insert(Bucket::Single(key));
+            }
+            btree_map::Entry::Occupied(mut slot) => slot.get_mut().insert(key),
+        }
+    }
+
+    fn remove(&mut self, key: &K) {
+        let btree_map::Entry::Occupied(mut slot) = self.blocks.entry(key.address() >> BLOCK_SHIFT)
+        else {
+            unreachable!("RT address index out of sync");
+        };
+        if slot.get_mut().remove(key) {
+            slot.remove();
+        }
+    }
+
+    fn range(&self, lo: u64, hi: u64) -> impl Iterator<Item = K> + '_ {
+        self.blocks
+            .range((lo >> BLOCK_SHIFT)..=((hi - 1) >> BLOCK_SHIFT))
+            .flat_map(move |(_, bucket)| {
+                let keys = bucket.keys();
+                let first = keys.partition_point(|key| key.address() < lo);
+                let end = keys.partition_point(|key| key.address() < hi);
+                keys[first..end].iter().copied()
+            })
+    }
+
+    fn trim(&mut self, spans: &Spans) {
+        self.blocks.retain(|_, bucket| {
+            let keys = bucket.keys();
+            let (first, last) = (keys[0].address(), keys[keys.len() - 1].address());
+            if spans.containing(first).is_some_and(|(_, hi)| last < hi) {
+                return false;
+            }
+            if spans.overlaps(first, last)
+                && let Bucket::Many(keys) = bucket
+            {
+                keys.retain(|key| spans.containing(key.address()).is_none());
+                return !keys.is_empty();
+            }
+            true
+        });
     }
 }
 
@@ -111,7 +215,7 @@ impl AddressKey for (u64, u32, i32) {
 /// keys affect the optional ordered index. Both live under the caller's lock.
 pub(super) struct AddressMap<K, V> {
     map: HashMap<K, V>,
-    keys: Option<BTreeSet<K>>,
+    keys: Option<AddressIndex<K>>,
 }
 
 impl<K, V> Deref for AddressMap<K, V> {
@@ -126,7 +230,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
     pub(super) fn new(indexed: bool) -> Self {
         Self {
             map: HashMap::new(),
-            keys: indexed.then(BTreeSet::new),
+            keys: indexed.then(AddressIndex::new),
         }
     }
 
@@ -161,7 +265,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
             return Vec::new();
         }
         if let Some(keys) = &self.keys {
-            keys.range(K::first(lo)..K::first(hi)).copied().collect()
+            keys.range(lo, hi).collect()
         } else {
             self.map
                 .keys()
@@ -188,11 +292,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
             if lo >= hi {
                 continue;
             }
-            candidates.extend(
-                keys.range(K::first(lo)..K::first(hi))
-                    .take(sparse_left + 1)
-                    .copied(),
-            );
+            candidates.extend(keys.range(lo, hi).take(sparse_left + 1));
             if candidates.len() > sparse_left {
                 self.invalidate_dense(spans, removed);
                 break;
@@ -215,15 +315,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
             .take()
             .expect("dense RT eviction requires an address index");
         invalidate(&mut self.map, spans, |key| key.address(), removed);
-        match *spans {
-            Spans::One((lo, hi)) if keys.first().is_some_and(|key| lo <= key.address()) => {
-                keys = keys.split_off(&K::first(hi));
-            }
-            Spans::One((lo, hi)) if keys.last().is_some_and(|key| key.address() < hi) => {
-                keys.split_off(&K::first(lo));
-            }
-            _ => keys.retain(|key| spans.containing(key.address()).is_none()),
-        }
+        keys.trim(spans);
         self.keys = Some(keys);
     }
 }
@@ -460,7 +552,17 @@ mod tests {
                 _ => assert_eq!(indexed.insert(key, step), scanned.insert(key, step)),
             }
             assert_eq!(indexed.map, scanned.map);
-            assert_eq!(indexed.keys.as_ref().unwrap().len(), indexed.len());
+            assert_eq!(
+                indexed
+                    .keys
+                    .as_ref()
+                    .unwrap()
+                    .blocks
+                    .values()
+                    .map(|b| b.keys().len())
+                    .sum::<usize>(),
+                indexed.len()
+            );
         }
     }
 
@@ -508,9 +610,44 @@ mod tests {
                 b.sort_unstable();
                 assert_eq!(a, b);
                 assert_eq!(indexed.map, scanned.map);
-                let expected: BTreeSet<_> = scanned.keys_in((0, 1024)).into_iter().collect();
-                assert_eq!(indexed.keys.as_ref().unwrap(), &expected);
+                let mut expected = scanned.keys_in((0, 1024));
+                expected.sort_unstable();
+                assert_eq!(indexed.keys_in((0, 1024)), expected);
             }
         }
+    }
+
+    #[test]
+    fn block_edges_and_multiple_dense_ranges_keep_exact_composite_keys() {
+        const BLOCK: u64 = 1 << BLOCK_SHIFT;
+        let mut scanned = AddressMap::new(false);
+        let mut indexed = AddressMap::new(true);
+        for block in 0..10 {
+            for offset in (0..256).chain([BLOCK - 1]) {
+                for tail in [i32::MIN, 0] {
+                    let key = (block * BLOCK + offset, 0, tail);
+                    indexed.insert(key, block);
+                    scanned.insert(key, block);
+                }
+            }
+        }
+        let ranges = [
+            (BLOCK - 1, BLOCK + 1),
+            (2 * BLOCK + 30, 5 * BLOCK + 20),
+            (7 * BLOCK, 8 * BLOCK),
+        ];
+        let removed = indexed.invalidate(&Spans::joined(ranges.to_vec()), |_, _, _| {});
+        assert_eq!(
+            removed,
+            scanned.invalidate(&Spans::joined(ranges.to_vec()), |_, _, _| {})
+        );
+        assert_eq!(indexed.map, scanned.map);
+        let mut kept = scanned.keys_in((0, 10 * BLOCK));
+        kept.sort_unstable();
+        assert_eq!(indexed.keys_in((0, 10 * BLOCK)), kept);
+        assert_eq!(
+            indexed.keys_in((BLOCK, BLOCK + 2)),
+            [(BLOCK + 1, 0, i32::MIN), (BLOCK + 1, 0, 0)]
+        );
     }
 }
