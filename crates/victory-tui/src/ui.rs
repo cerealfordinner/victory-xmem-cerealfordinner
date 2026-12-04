@@ -19,7 +19,6 @@ const DRACULA_RED: Color = Color::Rgb(255, 85, 85);
 const DRACULA_YELLOW: Color = Color::Rgb(241, 250, 140);
 const DRACULA_PURPLE: Color = Color::Rgb(189, 147, 249);
 const DRACULA_PINK: Color = Color::Rgb(255, 121, 198);
-const DRACULA_ORANGE: Color = Color::Rgb(255, 184, 108);
 const DRACULA_COMMENT: Color = Color::Rgb(98, 114, 164);
 const DRACULA_SELECTION: Color = Color::Rgb(68, 71, 90);
 
@@ -111,50 +110,47 @@ fn draw_footer(f: &mut Frame<'_>, area: Rect) {
 }
 
 /* ---------------------------------------------------------------- */
-/* Dashboard                                                        */
+/* Dashboard (single page)                                          */
 /* ---------------------------------------------------------------- */
 
 fn draw_dashboard(f: &mut Frame<'_>, area: Rect, app: &App) {
     let chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
-        .split(area);
-
-    draw_sidebar(f, chunks[0], app);
-    draw_command_panel(f, chunks[1], app);
-}
-
-fn draw_sidebar(f: &mut Frame<'_>, area: Rect, app: &App) {
-    let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(12), Constraint::Min(0)])
+        .constraints([
+            Constraint::Length(10), // status + progress bars
+            Constraint::Length(8),  // quick actions
+            Constraint::Min(0),     // command output
+        ])
         .split(area);
 
-    draw_status_cards(f, chunks[0], app);
+    draw_status_with_bars(f, chunks[0], app);
     draw_quick_actions(f, chunks[1], app);
+    draw_command_panel(f, chunks[2], app);
 }
 
-fn draw_status_cards(f: &mut Frame<'_>, area: Rect, app: &App) {
-    let cards = [
-        ("Setup", app.setup_done, "deps, mesa, wine, prefix"),
-        ("Build", app.build_done, "victory.exe"),
-        ("Game", app.game_configured, "run.conf"),
-        ("GPU", app.gpu_amd, "AMD card"),
+fn draw_status_with_bars(f: &mut Frame<'_>, area: Rect, app: &App) {
+    let items = [
+        ("Setup", app.setup_done, "deps, dlls, mesa, vkd3d, wine, prefix, victory"),
+        ("Build", app.build_done, "./build.sh — cargo build --release"),
+        ("Game", app.game_configured, "run.conf configured"),
+        ("GPU", app.gpu_amd, "AMD card detected"),
+        ("FSR4", detect_fs4(&app.root), "./setup.sh fsr4 — optional"),
     ];
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3); 4])
+        .constraints([Constraint::Length(3); 5])
         .split(area);
 
-    for (i, (label, status, detail)) in cards.into_iter().enumerate() {
-        let (sym, color) = match status {
-            Status::Ok => ("✓", DRACULA_GREEN),
-            Status::Missing => ("✗", DRACULA_RED),
-            Status::Unknown => ("?", DRACULA_YELLOW),
+    for (i, (label, status, detail)) in items.into_iter().enumerate() {
+        let (sym, color, pct) = match status {
+            Status::Ok => ("✓", DRACULA_GREEN, 1000),
+            Status::Missing => ("✗", DRACULA_RED, 0),
+            Status::Unknown => ("?", DRACULA_YELLOW, 500),
         };
 
-        let line = Line::from(vec![
+        // Label line
+        let label_line = Line::from(vec![
             Span::styled(
                 format!(" {sym}  {label:<10}"),
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
@@ -163,18 +159,34 @@ fn draw_status_cards(f: &mut Frame<'_>, area: Rect, app: &App) {
             Span::styled(detail, Style::default().fg(DRACULA_COMMENT)),
         ]);
 
-        let block = Block::default().borders(Borders::NONE);
-        f.render_widget(block, chunks[i]);
-        f.render_widget(Paragraph::new(line), chunks[i]);
+        // Progress bar line
+        let gauge = Gauge::default()
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(Span::styled(
+                        format!(" {label} "),
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    )),
+            )
+            .gauge_style(Style::default().fg(color).bg(DRACULA_SELECTION))
+            .ratio(pct as f64 / 1000.0);
+
+        f.render_widget(Paragraph::new(label_line), chunks[i]);
+        f.render_widget(gauge, chunks[i]);
     }
 }
 
-fn draw_quick_actions(f: &mut Frame<'_>, area: Rect, app: &App) {
+/* ---------------------------------------------------------------- */
+/* Quick actions (dashboard)                                        */
+/* ---------------------------------------------------------------- */
+
+fn draw_quick_actions(f: &mut Frame<'_>, area: Rect, _app: &App) {
     let actions = [
-        ("s", "Setup", "./setup.sh — deps, dlls, mesa, vkd3d, wine, prefix, victory"),
-        ("b", "Build", "./build.sh — cargo build --release"),
-        ("p", "Play", "./run.sh play — launch the game"),
-        ("u", "Update", "./update.sh — merge upstream + rebuild"),
+        ("S", "setup", "Run ./setup.sh"),
+        ("b", "build", "Run ./build.sh"),
+        ("p", "play", "Run ./run.sh play"),
+        ("u", "update", "Run ./update.sh"),
     ];
 
     let items: Vec<ListItem> = actions
@@ -200,32 +212,6 @@ fn draw_quick_actions(f: &mut Frame<'_>, area: Rect, app: &App) {
         )
         .style(Style::default().fg(DRACULA_FG));
     f.render_widget(list, area);
-
-    if app.run_active {
-        let warn = Paragraph::new(Line::from(vec![
-            Span::styled("⚠ ", Style::default().fg(DRACULA_RED).add_modifier(Modifier::BOLD)),
-            Span::styled(
-                "A run is already active.",
-                Style::default().fg(DRACULA_RED),
-            ),
-            Span::styled(
-                "Finish it before launching play.",
-                Style::default().fg(DRACULA_ORANGE),
-            ),
-        ]))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(Span::styled("Notice", Style::default().fg(DRACULA_RED))),
-        );
-        let notice_area = Rect {
-            x: area.x,
-            y: area.y.saturating_add(actions.len() as u16 + 4),
-            width: area.width,
-            height: 3,
-        };
-        f.render_widget(warn, notice_area);
-    }
 }
 
 fn draw_command_panel(f: &mut Frame<'_>, area: Rect, app: &App) {
@@ -303,67 +289,93 @@ fn draw_command_panel(f: &mut Frame<'_>, area: Rect, app: &App) {
 fn draw_setup(f: &mut Frame<'_>, area: Rect, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(14), Constraint::Min(0)])
+        .constraints([
+            Constraint::Length(8),  // steps
+            Constraint::Length(8),  // quick actions
+            Constraint::Min(0),     // command output
+        ])
         .split(area);
 
-    let steps = [
-        ("1", "setup", app.setup_done, "deps tools, dlls, mesa, vkd3d, wine, prefix, victory"),
-        ("b", "build", app.build_done, "./build.sh — cargo build --release"),
-        ("f", "fsr4", detect_fs4(&app.root), "./setup.sh fsr4 — optional FSR 4 step"),
+    draw_setup_steps(f, chunks[0], app);
+    draw_setup_actions(f, chunks[1], app);
+    draw_command_panel(f, chunks[2], app);
+}
+
+fn draw_setup_steps(f: &mut Frame<'_>, area: Rect, app: &App) {
+    let items = [
+        ("deps (mesa, vkd3d, wine)", app.setup_done),
+        ("victory binary built", app.build_done),
+        ("run.conf configured", app.game_configured),
+        ("AMD GPU detected", app.gpu_amd),
+        ("FSR4 dlls present", detect_fs4(&app.root)),
     ];
 
-    let chunks_steps = Layout::default()
+    let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3); 3])
-        .split(chunks[0]);
+        .constraints([Constraint::Length(3); 5])
+        .split(area);
 
-    for (i, (key, label, status, desc)) in steps.into_iter().enumerate() {
+    for (i, (label, status)) in items.into_iter().enumerate() {
         let (sym, color, pct) = match status {
             Status::Ok => ("✓", DRACULA_GREEN, 1000),
             Status::Missing => ("✗", DRACULA_RED, 0),
             Status::Unknown => ("?", DRACULA_YELLOW, 500),
         };
 
-         // Step label line
         let label_line = Line::from(vec![
             Span::styled(
-                format!(" [{key}] "),
-                Style::default().fg(DRACULA_YELLOW).add_modifier(Modifier::BOLD),
+                format!(" {sym}  {label}"),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
             ),
-            Span::raw(label),
-            Span::styled(" — ", Style::default().fg(DRACULA_COMMENT)),
-            Span::styled(desc, Style::default().fg(DRACULA_COMMENT)),
         ]);
 
-        // Progress bar line
         let gauge = Gauge::default()
             .block(
                 Block::default()
                     .borders(Borders::ALL)
                     .title(Span::styled(
-                        format!(" {sym}  {label} "),
+                        format!(" {label} "),
                         Style::default().fg(color).add_modifier(Modifier::BOLD),
                     )),
             )
             .gauge_style(Style::default().fg(color).bg(DRACULA_SELECTION))
             .ratio(pct as f64 / 1000.0);
 
-        f.render_widget(Paragraph::new(label_line), chunks_steps[i]);
-        f.render_widget(gauge, chunks_steps[i]);
+        f.render_widget(Paragraph::new(label_line), chunks[i]);
+        f.render_widget(gauge, chunks[i]);
     }
+}
 
-    let back = Paragraph::new(Span::styled(
-        "Esc: back to dashboard",
-        Style::default().fg(DRACULA_COMMENT),
-    ));
-    f.render_widget(back, Rect {
-        x: chunks[0].x,
-        y: chunks[0].y.saturating_add(steps.len() as u16 * 3 + 3),
-        width: chunks[0].width,
-        height: 1,
-    });
+fn draw_setup_actions(f: &mut Frame<'_>, area: Rect, _app: &App) {
+    let actions = [
+        ("1", "setup", "Run ./setup.sh (deps, dlls, mesa, vkd3d, wine, prefix, victory)"),
+        ("b", "build", "Run ./build.sh — cargo build --release"),
+        ("f", "fsr4", "Run ./setup.sh fsr4 — install FSR4 dlls"),
+    ];
 
-    draw_command_panel(f, chunks[1], app);
+    let items: Vec<ListItem> = actions
+        .iter()
+        .map(|(key, label, desc)| {
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    format!(" [{key}] "),
+                    Style::default().fg(DRACULA_YELLOW).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(*label),
+                Span::styled(" — ", Style::default().fg(DRACULA_COMMENT)),
+                Span::styled(*desc, Style::default().fg(DRACULA_COMMENT)),
+            ]))
+        })
+        .collect();
+
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(Span::styled("Setup actions", Style::default().fg(DRACULA_CYAN))),
+        )
+        .style(Style::default().fg(DRACULA_FG));
+    f.render_widget(list, area);
 }
 
 /* ---------------------------------------------------------------- */
