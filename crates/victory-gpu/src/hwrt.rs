@@ -5371,8 +5371,10 @@ impl HwRtManager {
         };
         let Some(use_table) = use_table else {
             REMAP_DIAG[12].fetch_add(1, Ordering::Relaxed);
-            // Preserve `BlasRefs` for whatever table `args` still names after OOM.
-            let preserved = cell.0.lock().unwrap_or_else(|e| e.into_inner()).current_refs();
+            // Preserve `BlasRefs` for whatever table `args` still names after OOM,
+            // and extend its tracked submission lifetime to this submission.
+            let (number, _) = crate::host::submissions();
+            let preserved = cell.0.lock().unwrap_or_else(|e| e.into_inner()).preserve_on_oom(number);
             REMAP_DIAG[6].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             return preserved;
         };

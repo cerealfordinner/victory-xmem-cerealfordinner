@@ -361,12 +361,21 @@ impl<P, R> Default for RemapRun<P, R> {
 
 impl<P, R> RemapRun<P, R> {
     /// Returns the BLAS refs currently protecting the arguments in `args`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn current_refs(&self) -> Option<Arc<R>> {
         if let Some(snap) = &self.snapshot {
             Some(Arc::clone(&snap.refs))
         } else {
             self.refs.as_ref().map(Arc::clone)
         }
+    }
+
+    /// Preserves existing BLAS refs on upload allocation failure and records
+    /// that submission `number` continues referencing those preserved arguments.
+    pub(super) fn preserve_on_oom(&mut self, number: u64) -> Option<Arc<R>> {
+        let refs = self.current_refs()?;
+        self.number = self.number.max(number);
+        Some(refs)
     }
 
     /// Safely binds `use_table` onto this list's indirect argument storage,
@@ -418,6 +427,7 @@ impl<P, R> RemapRun<P, R> {
         retire_snapshot: impl FnMut(Arc<Snapshot<P, R>>),
         retire_refs: impl FnMut(Arc<R>),
     ) -> BindOutcome<R> {
+        let prev_number = self.number;
         let out = self.bind_no_wait_inner(
             use_table,
             number,
@@ -429,8 +439,7 @@ impl<P, R> RemapRun<P, R> {
         );
         debug_assert!(
             !out.prior_in_flight,
-            "RemapRun::bind_no_wait reused while prior submission {} is still in flight (current={}, finished={})",
-            self.number, number, finished
+            "RemapRun::bind_no_wait reused while prior submission {prev_number} is still in flight (current={number}, finished={finished})"
         );
         out
     }
@@ -527,6 +536,7 @@ impl<P, R> RemapRun<P, R> {
                 wait(self.number);
                 waited_prior = true;
             } else if let Some(refs) = self.current_refs() {
+                self.number = self.number.max(number);
                 retire_unused(
                     use_table,
                     &mut retire_piece,
@@ -1283,6 +1293,7 @@ mod tests {
         );
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "still in flight")]
     fn bind_no_wait_panics_in_debug_on_in_flight_prior_reuse() {
@@ -1324,5 +1335,249 @@ mod tests {
             )
             .unwrap();
         let _ = run.bind_no_wait(use2, 11, 9, |_, _| {}, |_| {}, |_| {}, |_| {});
+    }
+
+    #[test]
+    fn repeated_in_flight_reuse_tracks_lifetime_until_completion() {
+        let pool = MockPool::new();
+        let mut cache = TableCache::default();
+        let make = |cache: &mut TableCache<MockPiece, MockRefs>,
+                    ver: u64,
+                    reuse: bool,
+                    entries: &[(u64, u64)],
+                    sub: u64| {
+            cache
+                .prepare_remap(
+                    ver,
+                    reuse,
+                    |b| {
+                        b.extend_from_slice(entries);
+                        (entries.to_vec(), 0)
+                    },
+                    |named, src| MockRefs {
+                        held_blases: named.iter().map(|&i| src[i].1).collect(),
+                    },
+                    |e| Some(pool.alloc_and_write(e)),
+                    |r| pool.retire_refs(sub, r),
+                    |s| pool.retire_snap(sub, s),
+                )
+                .unwrap()
+        };
+
+        let mut next_ver = 1u64;
+        for init_shared in [true, false] {
+            for cand_shared in [true, false] {
+                let mut run = RemapRun::default();
+                let mut arg_va = 0u64;
+                let mut arg_mask = 0u32;
+
+                // Submission 10 binds the original table (finished = 9).
+                let v10 = next_ver;
+                next_ver += 1;
+                let use10 = make(&mut cache, v10, init_shared, &[(0x1000, 0xA000)], 10);
+                let out10 = run.bind_no_wait(
+                    use10,
+                    10,
+                    9,
+                    |va, mask| {
+                        arg_va = va;
+                        arg_mask = mask;
+                    },
+                    |p| pool.retire_piece(10, p),
+                    |s| pool.retire_snap(10, s),
+                    |r| pool.retire_refs(10, r),
+                );
+                assert!(out10.args_written && !out10.prior_in_flight);
+                let first_va = arg_va;
+                let first_mask = arg_mask;
+
+                // Submission 11 (finished = 9) sees prior in-flight reuse:
+                // must preserve sub 10 args/refs and extend tracked lifetime to 11.
+                let v11 = next_ver;
+                next_ver += 1;
+                let use11 = make(
+                    &mut cache,
+                    v11,
+                    cand_shared,
+                    &[(0x1000, 0xA000), (0x2000, 0xB000)],
+                    11,
+                );
+                let out11 = run.bind_no_wait_inner(
+                    use11,
+                    11,
+                    9,
+                    |va, mask| {
+                        arg_va = va;
+                        arg_mask = mask;
+                    },
+                    |p| pool.retire_piece(11, p),
+                    |s| pool.retire_snap(11, s),
+                    |r| pool.retire_refs(11, r),
+                );
+                assert!(out11.prior_in_flight && !out11.args_written && !out11.same_sub_conflict);
+                assert_eq!((arg_va, arg_mask), (first_va, first_mask));
+                assert_eq!(out11.refs.held_blases, vec![0xA000]);
+
+                // Submission 12 with finished = 10 (10 done, 11 still in flight reading preserved args):
+                // must STILL reject overwriting args.
+                let v12 = next_ver;
+                next_ver += 1;
+                let use12 = make(&mut cache, v12, cand_shared, &[(0x3000, 0xC000)], 12);
+                let out12 = run.bind_no_wait_inner(
+                    use12,
+                    12,
+                    10,
+                    |va, mask| {
+                        arg_va = va;
+                        arg_mask = mask;
+                    },
+                    |p| pool.retire_piece(12, p),
+                    |s| pool.retire_snap(12, s),
+                    |r| pool.retire_refs(12, r),
+                );
+                assert!(out12.prior_in_flight && !out12.args_written && !out12.same_sub_conflict);
+                assert_eq!((arg_va, arg_mask), (first_va, first_mask));
+                assert_eq!(out12.refs.held_blases, vec![0xA000]);
+
+                // Once submission 12 completes (finished = 12), sub 13 rebinds cleanly.
+                let v13 = next_ver;
+                next_ver += 1;
+                let use13 = make(&mut cache, v13, cand_shared, &[(0x5000, 0xE000)], 13);
+                let out13 = run.bind_no_wait(
+                    use13,
+                    13,
+                    12,
+                    |va, mask| {
+                        arg_va = va;
+                        arg_mask = mask;
+                    },
+                    |p| pool.retire_piece(13, p),
+                    |s| pool.retire_snap(13, s),
+                    |r| pool.retire_refs(13, r),
+                );
+                assert!(out13.args_written && !out13.prior_in_flight);
+                assert_ne!(arg_va, first_va);
+                assert_eq!(out13.refs.held_blases, vec![0xE000]);
+
+                drop(run);
+                drop(out10);
+                drop(out11);
+                drop(out12);
+                drop(out13);
+            }
+        }
+
+        drop(cache);
+        pool.bury(10_000);
+        let inner = pool.inner.lock().unwrap();
+        assert!(inner.retired.is_empty());
+        assert_eq!(inner.spare.len(), inner.live_buffers);
+    }
+
+    #[test]
+    fn preserve_on_oom_tracks_lifetime_across_submissions() {
+        let pool = MockPool::new();
+        let mut cache = TableCache::default();
+        let mut run = RemapRun::default();
+
+        // Fresh cell: preserve_on_oom returns None without setting self.number.
+        assert!(run.preserve_on_oom(5).is_none());
+
+        let make = |cache: &mut TableCache<MockPiece, MockRefs>,
+                    ver: u64,
+                    reuse: bool,
+                    entries: &[(u64, u64)],
+                    sub: u64| {
+            cache
+                .prepare_remap(
+                    ver,
+                    reuse,
+                    |b| {
+                        b.extend_from_slice(entries);
+                        (entries.to_vec(), 0)
+                    },
+                    |named, src| MockRefs {
+                        held_blases: named.iter().map(|&i| src[i].1).collect(),
+                    },
+                    |e| Some(pool.alloc_and_write(e)),
+                    |r| pool.retire_refs(sub, r),
+                    |s| pool.retire_snap(sub, s),
+                )
+                .unwrap()
+        };
+
+        // Test both Owned and Shared bound state across OOM.
+        for reuse in [false, true] {
+            let mut arg_va = 0u64;
+            let mut arg_mask = 0u32;
+            let u20 = make(&mut cache, if reuse { 10 } else { 1 }, reuse, &[(0x1000, 0xA000)], 20);
+            let out20 = run.bind_no_wait(
+                u20,
+                20,
+                19,
+                |va, mask| {
+                    arg_va = va;
+                    arg_mask = mask;
+                },
+                |p| pool.retire_piece(20, p),
+                |s| pool.retire_snap(20, s),
+                |r| pool.retire_refs(20, r),
+            );
+            assert!(out20.args_written);
+            let first_va = arg_va;
+
+            // Submission 21 hits OOM: preserves refs and extends lifetime to 21.
+            let oom_refs = run.preserve_on_oom(21).expect("bound cell must preserve refs");
+            assert_eq!(oom_refs.held_blases, vec![0xA000]);
+
+            // Submission 22 with finished = 20 (sub 20 done, sub 21 still in flight):
+            // must reject overwriting args.
+            let u22 = make(&mut cache, if reuse { 11 } else { 2 }, reuse, &[(0x2000, 0xB000)], 22);
+            let out22 = run.bind_no_wait_inner(
+                u22,
+                22,
+                20,
+                |va, mask| {
+                    arg_va = va;
+                    arg_mask = mask;
+                },
+                |p| pool.retire_piece(22, p),
+                |s| pool.retire_snap(22, s),
+                |r| pool.retire_refs(22, r),
+            );
+            assert!(out22.prior_in_flight && !out22.args_written);
+            assert_eq!(arg_va, first_va);
+
+            // Once submission 22 completes (finished = 22), sub 23 rebinds normally.
+            let u23 = make(&mut cache, if reuse { 12 } else { 3 }, reuse, &[(0x3000, 0xC000)], 23);
+            let out23 = run.bind_no_wait(
+                u23,
+                23,
+                22,
+                |va, mask| {
+                    arg_va = va;
+                    arg_mask = mask;
+                },
+                |p| pool.retire_piece(23, p),
+                |s| pool.retire_snap(23, s),
+                |r| pool.retire_refs(23, r),
+            );
+            assert!(out23.args_written && !out23.prior_in_flight);
+            assert_ne!(arg_va, first_va);
+            drop(oom_refs);
+            drop(out20);
+            drop(out22);
+            drop(out23);
+            // Drain finished=23 cleanly before next iteration.
+            run = RemapRun::default();
+            let _ = arg_mask;
+        }
+
+        drop(cache);
+        drop(run);
+        pool.bury(10_000);
+        let inner = pool.inner.lock().unwrap();
+        assert!(inner.retired.is_empty());
+        assert_eq!(inner.spare.len(), inner.live_buffers);
     }
 }
