@@ -221,12 +221,17 @@ fn draw_command_panel(f: &mut Frame<'_>, area: Rect, app: &App) {
         "Command output".to_string()
     };
 
+    let visible_height = (area.height as usize).saturating_sub(2);
+    let total = app.log_lines.len();
+    // Clamp scroll so it can't scroll past the bottom.
+    let max_scroll = total.saturating_sub(visible_height);
+    let scroll = app.command_scroll.min(max_scroll);
+
     let visible: Vec<ListItem> = app
         .log_lines
         .iter()
-        .rev()
-        .take((area.height as usize).saturating_sub(2))
-        .rev()
+        .skip(scroll)
+        .take(visible_height)
         .map(|l| ListItem::new(Line::from(Span::raw(l))))
         .collect();
 
@@ -234,7 +239,10 @@ fn draw_command_panel(f: &mut Frame<'_>, area: Rect, app: &App) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(Span::styled(title, Style::default().fg(Color::Cyan))),
+                .title(Span::styled(
+                    format!("{title}  (scroll: j/k)"),
+                    Style::default().fg(Color::Cyan),
+                )),
         )
         .style(Style::default().fg(Color::White));
     f.render_widget(list, area);

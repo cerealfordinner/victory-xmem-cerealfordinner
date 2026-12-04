@@ -59,6 +59,10 @@ pub struct App {
     pub log_lines: Vec<String>,
     pub log_scroll: usize,
 
+    /// Scroll offset for the command output panel (dashboard/setup/run).
+    /// Auto-resets to 0 when new output arrives so it follows the bottom.
+    pub command_scroll: usize,
+
     /// Settings editor state (run.conf).
     pub settings_text: String,
     pub settings_dirty: bool,
@@ -84,6 +88,7 @@ impl App {
             needs_refresh: true,
             log_lines: Vec::new(),
             log_scroll: 0,
+            command_scroll: 0,
             settings_text,
             settings_dirty: false,
             settings_path,
@@ -104,6 +109,19 @@ impl App {
     }
 
     pub fn handle_key(&mut self, code: KeyCode) -> Result<bool> {
+        // Scroll the command output panel (j/k) on any screen that shows it.
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.command_scroll = self.command_scroll.saturating_add(1);
+                return Ok(false);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.command_scroll = self.command_scroll.saturating_sub(1);
+                return Ok(false);
+            }
+            _ => {}
+        }
+
         // If a command is running, only let the user quit back to the dashboard.
         if self.pending.as_ref().map_or(false, |p| p.running) {
             match code {
@@ -282,6 +300,8 @@ impl App {
             drop(out);
             if !new_lines.is_empty() {
                 self.log_lines.extend(new_lines);
+                // Auto-follow the bottom of the command panel when new output arrives.
+                self.command_scroll = 0;
             }
         }
 
