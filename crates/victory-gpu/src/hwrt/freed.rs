@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, btree_map::Entry};
+use std::collections::{HashMap, hash_map::Entry};
 use std::hash::Hash;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -230,7 +230,7 @@ enum Layout<K, V> {
 struct Partitions<K, V> {
     home: Option<u64>,
     direct: [Shard<K, V>; SHARDS],
-    overflow: BTreeMap<u64, Shard<K, V>>,
+    overflow: HashMap<u64, Shard<K, V>>,
 }
 
 impl<K: AddressKey, V> Partitions<K, V> {
@@ -238,7 +238,7 @@ impl<K: AddressKey, V> Partitions<K, V> {
         Self {
             home: None,
             direct: std::array::from_fn(|_| Shard::new()),
-            overflow: BTreeMap::new(),
+            overflow: HashMap::new(),
         }
     }
 
@@ -290,11 +290,22 @@ impl<K: AddressKey, V> Partitions<K, V> {
                 keys.extend(self.direct[slot].map.keys().copied().filter(inside));
             }
         }
-        for (_, shard) in self
-            .overflow
-            .range((lo >> BAND_SHIFT)..=((hi - 1) >> BAND_SHIFT))
-        {
-            keys.extend(shard.map.keys().copied().filter(inside));
+        if !self.overflow.is_empty() {
+            let first = lo >> BAND_SHIFT;
+            let last = (hi - 1) >> BAND_SHIFT;
+            if last - first < self.overflow.len() as u64 {
+                for band in first..=last {
+                    if let Some(shard) = self.overflow.get(&band) {
+                        keys.extend(shard.map.keys().copied().filter(inside));
+                    }
+                }
+            } else {
+                for (&band, shard) in &self.overflow {
+                    if first <= band && band <= last {
+                        keys.extend(shard.map.keys().copied().filter(inside));
+                    }
+                }
+            }
         }
         keys
     }
@@ -306,27 +317,39 @@ impl<K: AddressKey, V> Partitions<K, V> {
                 count += self.direct[slot].invalidate(spans, &mut removed);
             }
         }
-        if !self.overflow.is_empty() {
-            let mut last = None;
-            let mut empty = Vec::new();
+        if self.overflow.is_empty() {
+            return count;
+        }
+        // A sparse free probes its band directly. For a wide free the
+        // populated directory is smaller than the address range itself.
+        let bands = spans
+            .as_slice()
+            .iter()
+            .filter(|&&(lo, hi)| lo < hi)
+            .map(|&(lo, hi)| ((hi - 1) >> BAND_SHIFT) - (lo >> BAND_SHIFT) + 1)
+            .sum::<u64>();
+        if bands >= self.overflow.len() as u64 {
+            self.overflow.retain(|_, shard| {
+                count += shard.invalidate(spans, &mut removed);
+                !shard.map.is_empty()
+            });
+        } else {
+            let mut next = 0;
             for &(lo, hi) in spans.as_slice() {
                 if lo >= hi {
                     continue;
                 }
-                let first = (lo >> BAND_SHIFT).max(last.map_or(0, |band| band + 1));
-                let end = (hi - 1) >> BAND_SHIFT;
-                if first <= end {
-                    for (&band, shard) in self.overflow.range_mut(first..=end) {
-                        count += shard.invalidate(spans, &mut removed);
-                        if shard.map.is_empty() {
-                            empty.push(band);
+                let first = (lo >> BAND_SHIFT).max(next);
+                let last = (hi - 1) >> BAND_SHIFT;
+                for band in first..=last {
+                    if let Entry::Occupied(mut entry) = self.overflow.entry(band) {
+                        count += entry.get_mut().invalidate(spans, &mut removed);
+                        if entry.get().map.is_empty() {
+                            entry.remove();
                         }
                     }
-                    last = Some(end);
                 }
-            }
-            for band in empty {
-                self.overflow.remove(&band);
+                next = last + 1;
             }
         }
         count
