@@ -14,6 +14,9 @@ use ratatui::{
     Terminal,
 };
 use std::io;
+use std::time::Duration;
+
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 fn main() -> Result<()> {
     enable_raw_mode()?;
@@ -39,14 +42,19 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<()> 
 
         terminal.draw(|f| ui::draw(f, app))?;
 
-        if let Event::Key(key) = event::read()? {
-            if key.kind != KeyEventKind::Press {
-                continue;
-            }
-            match app.handle_key(key.code) {
-                Ok(quit) if quit => return Ok(()),
-                Err(e) => return Err(e),
-                _ => {}
+        // Poll for input with a short timeout so the UI keeps redrawing and
+        // checking command completion while a long script (setup.sh, build.sh)
+        // is running, instead of blocking until a key is pressed.
+        if event::poll(POLL_INTERVAL)? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                match app.handle_key(key.code) {
+                    Ok(quit) if quit => return Ok(()),
+                    Err(e) => return Err(e),
+                    _ => {}
+                }
             }
         }
     }
