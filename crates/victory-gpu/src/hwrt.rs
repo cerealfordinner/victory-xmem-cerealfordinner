@@ -88,6 +88,7 @@ use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::This;
 
 mod freed;
+mod remap;
 use freed::AddressMap;
 
 /// `VICTORY_HW_RT=1` (off by default): hardware ray tracing. The title's
@@ -855,6 +856,7 @@ struct LeasePool<T> {
     /// Size, piece, when it was given back.
     free: Vec<(u64, T, u64)>,
     free_bytes: u64,
+    spare_limit: u64,
     /// The least `free_bytes` was lately (info only).
     low: LowWater,
     /// Spare pieces let go since the start: 0 for having lain
@@ -865,7 +867,17 @@ struct LeasePool<T> {
 
 impl<T> LeasePool<T> {
     const fn new() -> Self {
-        Self { free: Vec::new(), free_bytes: 0, low: LowWater::new(), gone: [0; 4] }
+        Self::with_spare(LEASE_SPARE)
+    }
+
+    const fn with_spare(spare_limit: u64) -> Self {
+        Self {
+            free: Vec::new(),
+            free_bytes: 0,
+            spare_limit,
+            low: LowWater::new(),
+            gone: [0; 4],
+        }
     }
 
     /// The size of the piece that holds `bytes`.
@@ -909,7 +921,7 @@ impl<T> LeasePool<T> {
                 i += 1;
             }
         }
-        while self.free_bytes > LEASE_SPARE {
+        while self.free_bytes > self.spare_limit {
             let Some((i, _)) = self.free.iter().enumerate().min_by_key(|(_, (_, _, at))| *at) else { break };
             let (b, piece, _) = self.free.swap_remove(i);
             self.free_bytes -= b;
@@ -1396,50 +1408,6 @@ fn pack_pick(due: Vec<(u64, u64, u64)>, budget: u64, most: usize) -> Vec<u64> {
     picked
 }
 
-/// The remap table ([`REMAP_HLSL`]) of `cap` (a power of two) slots: `live`
-/// (console BLAS, host BLAS) by linear probing. The places in `live` of the
-/// BLASes it names (all but those that did not fit, counted).
-fn table_entries(cap: u32, live: &[(u64, u64)]) -> (Vec<[u64; 2]>, Vec<usize>) {
-    let mut entries = vec![[0u64, 0u64]; cap as usize];
-    let mask = (cap - 1) as usize;
-    let mut named = Vec::with_capacity(live.len());
-    'live: for (i, &(key, host)) in live.iter().enumerate() {
-        if key == 0 {
-            continue;
-        }
-        let mut slot = (hash_u64(key) as usize) & mask;
-        for _ in 0..PROBES {
-            if entries[slot][0] == 0 {
-                entries[slot] = [key, host];
-                named.push(i);
-                continue 'live;
-            }
-            slot = (slot + 1) & mask;
-        }
-    }
-    (entries, named)
-}
-
-/// The most slots the remap looks at for one key (the shader too).
-const PROBES: usize = 64;
-
-/// What [`REMAP_HLSL`] finds for console BLAS `key` in `entries`.
-#[cfg(test)]
-fn remap_lookup(entries: &[[u64; 2]], key: u64) -> Option<u64> {
-    let mask = entries.len() - 1;
-    let slot = (hash_u64(key) as usize) & mask;
-    for step in 0..PROBES {
-        let e = entries[(slot + step) & mask];
-        if e[0] == 0 {
-            break;
-        }
-        if e[0] == key {
-            return Some(e[1]);
-        }
-    }
-    None
-}
-
 // ---------------------------------------------------------------------------
 // The instances' BLAS addresses, console to host, on the card
 // ---------------------------------------------------------------------------
@@ -1532,19 +1500,6 @@ void remap(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     g_dst.Store4(dst_off + 48, d3);
 }
 "#;
-
-#[inline]
-fn hash_u64(va: u64) -> u32 {
-    let lo = va as u32;
-    let hi = (va >> 32) as u32;
-    let mut h = lo ^ hi.wrapping_mul(0x9e37_79b9);
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x85eb_ca6b);
-    h ^= h >> 13;
-    h = h.wrapping_mul(0xc2b2_ae35);
-    h ^= h >> 16;
-    h
-}
 
 // ---------------------------------------------------------------------------
 // The host structures
@@ -3066,19 +3021,9 @@ struct ScratchPool {
 // free-threaded; used under `Mutex`.
 unsafe impl Send for ScratchPool {}
 
-/// The remap table (`console BLAS -> host BLAS`) in cached memory, made again
-/// only when the ledger's BLASes change ([`Ledger::version`]).
-#[derive(Default)]
-struct CachedBlasTable {
-    version: u64,
-    cap: u32,
-    entries: Vec<[u64; 2]>,
-    /// The buffers of the BLASes in `entries`.
-    refs: Option<Arc<BlasRefs>>,
-    /// BLASes that found no slot (never with the table's sizing), or had no
-    /// buffer: a bug.
-    left_out: usize,
-}
+/// The remap table (`console BLAS -> host BLAS`) in cached memory and its
+/// latest immutable GPU-readable snapshot, keyed by [`Ledger::version`].
+type CachedBlasTable = remap::TableCache<TablePiece, BlasRefs>;
 
 /// The indirect arguments of a TLAS's instance remap ([`REMAP_HLSL`]): the
 /// table's address (root SRV `t1`), its mask (root constant 1), the groups.
@@ -3094,8 +3039,8 @@ struct TablePiece {
     bucket: u64,
 }
 
-// SAFETY: D3D12 resources are free-threaded; the mapping is written by one
-// thread at a time (the submitting one).
+// SAFETY: D3D12 resources are free-threaded; the mapping is written once per
+// snapshot/table allocation on the submitting thread.
 unsafe impl Send for TablePiece {}
 // SAFETY: as above.
 unsafe impl Sync for TablePiece {}
@@ -3114,21 +3059,11 @@ impl Drop for TablePiece {
     }
 }
 
-/// What a TLAS's remap step wrote for its list's last run: the table and
-/// the BLASes it names, kept until the list is reset or runs again, and the
-/// number of that submission.
-#[derive(Default)]
-struct RemapRun {
-    number: u64,
-    piece: Option<TablePiece>,
-    refs: Option<Arc<BlasRefs>>,
-}
-
-/// [`RemapRun`] of one remap in a list, which the list holds
+/// [`remap::RemapRun`] of one remap in a list, which the list holds
 /// ([`HostList::hold`], at translation: the step may not, the list's steps
 /// being locked while they run).
 #[derive(Default)]
-struct RemapCell(Mutex<RemapRun>);
+struct RemapCell(Mutex<remap::RemapRun<TablePiece, BlasRefs>>);
 
 /// A remap's indirect arguments in its list's upload memory (alive while
 /// the list's steps are).
@@ -4232,7 +4167,7 @@ impl HwRtManager {
             tlas_floor,
             remap_sig,
             zero_table,
-            tables: Mutex::new(LeasePool::new()),
+            tables: Mutex::new(LeasePool::with_spare(remap::REMAP_TABLE_SPARE_BYTES)),
             registry: RwLock::new(AddressMap::new(freed_index_on())),
             ledger: Mutex::new(Ledger::new()),
             blas_table: Mutex::new(CachedBlasTable::default()),
@@ -5344,71 +5279,73 @@ impl HwRtManager {
     /// The BLASes it names; `None` if no memory (counted; the arguments keep
     /// naming what they named, which is alive).
     fn write_table(&self, ledger: &Ledger<Arc<HostAs>>, args: ArgsAt, cell: &RemapCell) -> Option<Arc<BlasRefs>> {
-        let mut cached = self.blas_table.lock().unwrap_or_else(|e| e.into_inner());
-        if cached.version != ledger.version || cached.refs.is_none() {
-            let mut live = Vec::new();
-            let mut hosts = Vec::new();
-            // (A BLAS reaches the ledger only through a build or copy whose
-            // translation made its buffer: one without is a bug, left out.)
-            let mut unmade = 0;
-            ledger.map.visit(|&c_va, entry| {
-                if entry.blas && c_va != 0 {
-                    match entry.host.mem() {
-                        Some(mem) => {
-                            live.push((c_va, mem.gpu_va));
-                            hosts.push(&mem.kept);
+        // NOTE: `#374` (`VICTORY_HW_RT_NAMED`) attaches a unique per-remap stamp
+        // after the entries and must pass `reuse_snapshots = false` when active.
+        let use_table = {
+            let mut cached = self.blas_table.lock().unwrap_or_else(|e| e.into_inner());
+            let reuse_snapshots = remap_snapshots_on();
+            cached.prepare_remap(
+                ledger.version,
+                reuse_snapshots,
+                || {
+                    let mut live = Vec::new();
+                    let mut hosts = Vec::new();
+                    // (A BLAS reaches the ledger only through a build or copy whose
+                    // translation made its buffer: one without is a bug, left out.)
+                    let mut unmade = 0;
+                    ledger.map.visit(|&c_va, entry| {
+                        if entry.blas && c_va != 0 {
+                            match entry.host.mem() {
+                                Some(mem) => {
+                                    live.push((c_va, mem.gpu_va));
+                                    hosts.push(mem.kept.clone());
+                                }
+                                None => unmade += 1,
+                            }
                         }
-                        None => unmade += 1,
-                    }
-                }
-            });
-            // The table at its load factor of at most a half.
-            let cap = ((live.len() + 1024) * 2).next_power_of_two().max(4096) as u32;
-            let (entries, named) = table_entries(cap, &live);
-            cached.left_out = live.len() - named.len() + unmade;
-            let held = named.iter().map(|&i| hosts[i].clone()).collect();
-            cached.entries = entries;
-            cached.version = ledger.version;
-            cached.cap = cap;
-            // The table it replaces may still be held by TLASes: retired
-            // with them.
-            if let Some(old) = cached.refs.replace(Arc::new(BlasRefs { held })) {
-                retire(old);
-            }
-        }
-        let cap = cached.cap;
-        let Some(piece) = self.table_piece(u64::from(cap) * 16) else {
-            NOT_DONE.fetch_add(1, Ordering::Relaxed);
-            static SAID: AtomicU64 = AtomicU64::new(0);
-            if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
-                tracing::error!("hwrt: no upload memory for a remap table (a bug; counted)");
-            }
-            return None;
-        };
-        // SAFETY: the piece holds `cap` slots; `args` is the remap's
-        // `REMAP_ARGS` bytes of upload memory, which the list keeps while
-        // its steps live.
-        unsafe {
-            std::ptr::copy_nonoverlapping(cached.entries.as_ptr(), piece.ptr.cast::<[u64; 2]>(), cap as usize);
-            args.0.cast::<u64>().write_unaligned(piece.gpu_va);
-            args.0.add(8).cast::<u32>().write_unaligned(cap - 1);
-        }
-        let refs = cached.refs.clone();
-        drop(cached);
+                    });
+                    (live, hosts, unmade)
+                },
+                |named, hosts| BlasRefs {
+                    held: named.iter().map(|&i| hosts[i].clone()).collect(),
+                },
+                |bytes| {
+                    let Some(piece) = self.table_piece(bytes) else {
+                        NOT_DONE.fetch_add(1, Ordering::Relaxed);
+                        static SAID: AtomicU64 = AtomicU64::new(0);
+                        if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                            tracing::error!("hwrt: no upload memory for a remap table (a bug; counted)");
+                        }
+                        return None;
+                    };
+                    let (gpu_va, ptr, bucket) = (piece.gpu_va, piece.ptr, piece.bucket);
+                    Some((piece, gpu_va, ptr, bucket))
+                },
+                retire,
+                retire,
+            )
+        }?;
         // (Inside the submission: the newest number begun is its own.)
         let (number, finished) = crate::host::submissions();
         let mut run = cell.0.lock().unwrap_or_else(|e| e.into_inner());
-        if run.number != 0 && run.number > finished {
+        let (refs, _, rewritten) = run.bind(
+            use_table,
+            number,
+            finished,
+            |gpu_va, mask| unsafe {
+                // SAFETY: `args` is the remap's `REMAP_ARGS` bytes of upload
+                // memory, which the list keeps while its steps live.
+                args.0.cast::<u64>().write_unaligned(gpu_va);
+                args.0.add(8).cast::<u32>().write_unaligned(mask);
+            },
+            retire,
+            retire,
+            retire,
+        );
+        if rewritten {
             REMAP_REWRITTEN.fetch_add(1, Ordering::Relaxed);
         }
-        run.number = number;
-        if let Some(old) = run.piece.replace(piece) {
-            retire(old);
-        }
-        if let Some(old) = std::mem::replace(&mut run.refs, refs.clone()) {
-            retire(old);
-        }
-        refs
+        Some(refs)
     }
 
     /// A piece of upload memory of at least `bytes` for a remap table.
@@ -7021,6 +6958,11 @@ fn freed_index_on() -> bool {
     *ON.get_or_init(|| requested() && freed::enabled(std::env::var_os("VICTORY_HW_RT_FREED_INDEX").as_deref()))
 }
 
+fn remap_snapshots_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| requested() && remap::enabled(std::env::var_os("VICTORY_HW_RT_REMAP_SNAPSHOTS").as_deref()))
+}
+
 static FREES: freed::Gate = freed::Gate::new();
 thread_local! {
     static GATHERING_FREES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -7994,13 +7936,13 @@ mod tests {
     fn every_live_blas_is_found_in_the_remap_table() {
         let live: Vec<(u64, u64)> = (1..=3000u64).map(|k| (k * 0x1_0000, 0xA000_0000 + k * 0x100)).collect();
         let cap = ((live.len() + 1024) * 2).next_power_of_two() as u32;
-        let (table, named) = table_entries(cap, &live);
+        let (table, named) = remap::table_entries(cap, &live);
         assert_eq!(named.len(), live.len(), "none left out");
         for &(k, h) in &live {
-            assert_eq!(remap_lookup(&table, k), Some(h));
+            assert_eq!(remap::remap_lookup(&table, k), Some(h));
         }
-        assert_eq!(remap_lookup(&table, 0x1234_5678), None);
-        assert_eq!(remap_lookup(&table, 0), None);
+        assert_eq!(remap::remap_lookup(&table, 0x1234_5678), None);
+        assert_eq!(remap::remap_lookup(&table, 0), None);
     }
 
     #[test]
