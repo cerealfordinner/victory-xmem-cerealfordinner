@@ -1,20 +1,41 @@
-use crate::app::{App, Screen, Status};
+use crate::app::{App, Screen, Status, detect_fs4};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, Paragraph},
+    widgets::{Block, Borders, Gauge, List, ListItem, Paragraph},
     Frame,
 };
 
 const INSTRUCTIONS: &str =
     "q: quit  1: setup  2: run  3: settings  4: logs  b: build  p: play  S: setup  u: update  F5: refresh";
 
+// Dracula theme palette.
+const DRACULA_BG: Color = Color::Rgb(40, 42, 54);
+const DRACULA_FG: Color = Color::Rgb(248, 248, 242);
+const DRACULA_CYAN: Color = Color::Rgb(139, 233, 253);
+const DRACULA_GREEN: Color = Color::Rgb(80, 250, 123);
+const DRACULA_RED: Color = Color::Rgb(255, 85, 85);
+const DRACULA_YELLOW: Color = Color::Rgb(241, 250, 140);
+const DRACULA_PURPLE: Color = Color::Rgb(189, 147, 249);
+const DRACULA_PINK: Color = Color::Rgb(255, 121, 198);
+const DRACULA_ORANGE: Color = Color::Rgb(255, 184, 108);
+const DRACULA_COMMENT: Color = Color::Rgb(98, 114, 164);
+const DRACULA_SELECTION: Color = Color::Rgb(68, 71, 90);
+
 pub fn draw(f: &mut Frame<'_>, app: &App) {
     draw_ui(f, app);
 }
 
 fn draw_ui(f: &mut Frame<'_>, app: &App) {
+    // Paint the whole screen with the Dracula background so cleared areas match.
+    let bg = ratatui::widgets::Paragraph::new("")
+        .block(
+            Block::default()
+                .style(Style::default().bg(DRACULA_BG)),
+        );
+    f.render_widget(bg, f.size());
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -47,9 +68,9 @@ fn draw_header(f: &mut Frame<'_>, area: Rect, app: &App) {
         .into_iter()
         .map(|(label, status)| {
             let (sym, color) = match status {
-                Status::Ok => ("✓", Color::Green),
-                Status::Missing => ("✗", Color::Red),
-                Status::Unknown => ("?", Color::Yellow),
+                Status::Ok => ("✓", DRACULA_GREEN),
+                Status::Missing => ("✗", DRACULA_RED),
+                Status::Unknown => ("?", DRACULA_YELLOW),
             };
             Span::styled(
                 format!(" {} {} ", sym, label),
@@ -61,8 +82,8 @@ fn draw_header(f: &mut Frame<'_>, area: Rect, app: &App) {
     let title = Span::styled(
         " VIctory TUI ",
         Style::default()
-            .fg(Color::Cyan)
-            .bg(Color::DarkGray)
+            .fg(DRACULA_FG)
+            .bg(DRACULA_PURPLE)
             .add_modifier(Modifier::BOLD),
     );
 
@@ -128,9 +149,9 @@ fn draw_status_cards(f: &mut Frame<'_>, area: Rect, app: &App) {
 
     for (i, (label, status, detail)) in cards.into_iter().enumerate() {
         let (sym, color) = match status {
-            Status::Ok => ("✓", Color::Green),
-            Status::Missing => ("✗", Color::Red),
-            Status::Unknown => ("?", Color::Yellow),
+            Status::Ok => ("✓", DRACULA_GREEN),
+            Status::Missing => ("✗", DRACULA_RED),
+            Status::Unknown => ("?", DRACULA_YELLOW),
         };
 
         let line = Line::from(vec![
@@ -139,7 +160,7 @@ fn draw_status_cards(f: &mut Frame<'_>, area: Rect, app: &App) {
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             ),
             Span::raw("  "),
-            Span::styled(detail, Style::default().fg(Color::DarkGray)),
+            Span::styled(detail, Style::default().fg(DRACULA_COMMENT)),
         ]);
 
         let block = Block::default().borders(Borders::NONE);
@@ -162,11 +183,11 @@ fn draw_quick_actions(f: &mut Frame<'_>, area: Rect, app: &App) {
             ListItem::new(Line::from(vec![
                 Span::styled(
                     format!(" [{key}] "),
-                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                    Style::default().fg(DRACULA_YELLOW).add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(*label),
-                Span::styled(" — ", Style::default().fg(Color::DarkGray)),
-                Span::styled(*desc, Style::default().fg(Color::DarkGray)),
+                Span::styled(" — ", Style::default().fg(DRACULA_COMMENT)),
+                Span::styled(*desc, Style::default().fg(DRACULA_COMMENT)),
             ]))
         })
         .collect();
@@ -175,24 +196,27 @@ fn draw_quick_actions(f: &mut Frame<'_>, area: Rect, app: &App) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(Span::styled("Quick actions", Style::default().fg(Color::Cyan))),
+                .title(Span::styled("Quick actions", Style::default().fg(DRACULA_CYAN))),
         )
-        .style(Style::default().fg(Color::White));
+        .style(Style::default().fg(DRACULA_FG));
     f.render_widget(list, area);
 
     if app.run_active {
         let warn = Paragraph::new(Line::from(vec![
-            Span::styled("⚠ ", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+            Span::styled("⚠ ", Style::default().fg(DRACULA_RED).add_modifier(Modifier::BOLD)),
             Span::styled(
                 "A run is already active.",
-                Style::default().fg(Color::Red),
+                Style::default().fg(DRACULA_RED),
             ),
-            Span::raw("  Finish it before launching play."),
+            Span::styled(
+                "Finish it before launching play.",
+                Style::default().fg(DRACULA_ORANGE),
+            ),
         ]))
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(Span::styled("Notice", Style::default().fg(Color::Red))),
+                .title(Span::styled("Notice", Style::default().fg(DRACULA_RED))),
         );
         let notice_area = Rect {
             x: area.x,
@@ -241,10 +265,10 @@ fn draw_command_panel(f: &mut Frame<'_>, area: Rect, app: &App) {
                 .borders(Borders::ALL)
                 .title(Span::styled(
                     format!("{title}  (scroll: j/k)"),
-                    Style::default().fg(Color::Cyan),
+                    Style::default().fg(DRACULA_CYAN),
                 )),
         )
-        .style(Style::default().fg(Color::White));
+        .style(Style::default().fg(DRACULA_FG));
     f.render_widget(list, area);
 
     if running {
@@ -265,7 +289,7 @@ fn draw_command_panel(f: &mut Frame<'_>, area: Rect, app: &App) {
         if spin_area.width > 0 && spin_area.height > 0 && spin_area.x < f.size().width && spin_area.y < f.size().height {
             let spin = Paragraph::new(Span::styled(
                 format!("{spinner} running"),
-                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                Style::default().fg(DRACULA_PINK).add_modifier(Modifier::BOLD),
             ));
             f.render_widget(spin, spin_area);
         }
@@ -279,38 +303,65 @@ fn draw_command_panel(f: &mut Frame<'_>, area: Rect, app: &App) {
 fn draw_setup(f: &mut Frame<'_>, area: Rect, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(10), Constraint::Min(0)])
+        .constraints([Constraint::Length(14), Constraint::Min(0)])
         .split(area);
 
     let steps = [
-        ("1", "setup", "deps tools, dlls, mesa, vkd3d, wine, prefix, victory"),
-        ("b", "build", "./build.sh — cargo build --release"),
-        ("f", "fsr4", "./setup.sh fsr4 — optional FSR 4 step"),
+        ("1", "setup", app.setup_done, "deps tools, dlls, mesa, vkd3d, wine, prefix, victory"),
+        ("b", "build", app.build_done, "./build.sh — cargo build --release"),
+        ("f", "fsr4", detect_fs4(&app.root), "./setup.sh fsr4 — optional FSR 4 step"),
     ];
 
-    let items: Vec<ListItem> = steps
-        .iter()
-        .map(|(key, label, desc)| {
-            ListItem::new(Line::from(vec![
-                Span::styled(
-                    format!(" [{key}] "),
-                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(*label),
-                Span::styled(" — ", Style::default().fg(Color::DarkGray)),
-                Span::styled(*desc, Style::default().fg(Color::DarkGray)),
-            ]))
-        })
-        .collect();
+    let chunks_steps = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3); 3])
+        .split(chunks[0]);
 
-    let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(Span::styled("Setup steps", Style::default().fg(Color::Cyan))),
-        )
-        .style(Style::default().fg(Color::White));
-    f.render_widget(list, chunks[0]);
+    for (i, (key, label, status, desc)) in steps.into_iter().enumerate() {
+        let (sym, color, pct) = match status {
+            Status::Ok => ("✓", DRACULA_GREEN, 1000),
+            Status::Missing => ("✗", DRACULA_RED, 0),
+            Status::Unknown => ("?", DRACULA_YELLOW, 500),
+        };
+
+         // Step label line
+        let label_line = Line::from(vec![
+            Span::styled(
+                format!(" [{key}] "),
+                Style::default().fg(DRACULA_YELLOW).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(label),
+            Span::styled(" — ", Style::default().fg(DRACULA_COMMENT)),
+            Span::styled(desc, Style::default().fg(DRACULA_COMMENT)),
+        ]);
+
+        // Progress bar line
+        let gauge = Gauge::default()
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(Span::styled(
+                        format!(" {sym}  {label} "),
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    )),
+            )
+            .gauge_style(Style::default().fg(color).bg(DRACULA_SELECTION))
+            .ratio(pct as f64 / 1000.0);
+
+        f.render_widget(Paragraph::new(label_line), chunks_steps[i]);
+        f.render_widget(gauge, chunks_steps[i]);
+    }
+
+    let back = Paragraph::new(Span::styled(
+        "Esc: back to dashboard",
+        Style::default().fg(DRACULA_COMMENT),
+    ));
+    f.render_widget(back, Rect {
+        x: chunks[0].x,
+        y: chunks[0].y.saturating_add(steps.len() as u16 * 3 + 3),
+        width: chunks[0].width,
+        height: 1,
+    });
 
     draw_command_panel(f, chunks[1], app);
 }
@@ -337,11 +388,11 @@ fn draw_run(f: &mut Frame<'_>, area: Rect, app: &App) {
             ListItem::new(Line::from(vec![
                 Span::styled(
                     format!(" [{key}] "),
-                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                    Style::default().fg(DRACULA_YELLOW).add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(*label),
-                Span::styled(" — ", Style::default().fg(Color::DarkGray)),
-                Span::styled(*desc, Style::default().fg(Color::DarkGray)),
+                Span::styled(" — ", Style::default().fg(DRACULA_COMMENT)),
+                Span::styled(*desc, Style::default().fg(DRACULA_COMMENT)),
             ]))
         })
         .collect();
@@ -350,9 +401,9 @@ fn draw_run(f: &mut Frame<'_>, area: Rect, app: &App) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(Span::styled("Run modes", Style::default().fg(Color::Cyan))),
+                .title(Span::styled("Run modes", Style::default().fg(DRACULA_CYAN))),
         )
-        .style(Style::default().fg(Color::White));
+        .style(Style::default().fg(DRACULA_FG));
     f.render_widget(list, chunks[0]);
 
     let ready = app.build_done == Status::Ok && app.game_configured == Status::Ok;
@@ -363,9 +414,20 @@ fn draw_run(f: &mut Frame<'_>, area: Rect, app: &App) {
     };
     let note = Paragraph::new(Span::styled(
         note_text,
-        Style::default().fg(if ready { Color::Green } else { Color::Red }),
+        Style::default().fg(if ready { DRACULA_GREEN } else { DRACULA_RED }),
     ));
     f.render_widget(note, chunks[1]);
+
+    let back = Paragraph::new(Span::styled(
+        "Esc: back to dashboard",
+        Style::default().fg(DRACULA_COMMENT),
+    ));
+    f.render_widget(back, Rect {
+        x: chunks[0].x,
+        y: chunks[0].y.saturating_add(modes.len() as u16 + 3),
+        width: chunks[0].width,
+        height: 1,
+    });
 
     draw_command_panel(f, Layout::default()
         .direction(Direction::Vertical)
@@ -385,7 +447,7 @@ fn draw_settings(f: &mut Frame<'_>, area: Rect, app: &App) {
 
     let hint = Paragraph::new(Line::from(vec![
         Span::raw("Edit run.conf directly. "),
-        Span::styled("s save", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Span::styled("s save", Style::default().fg(DRACULA_YELLOW).add_modifier(Modifier::BOLD)),
         Span::raw("  r reload  Esc back"),
     ]));
     f.render_widget(hint, chunks[0]);
@@ -401,9 +463,21 @@ fn draw_settings(f: &mut Frame<'_>, area: Rect, app: &App) {
     };
     let status = Paragraph::new(Line::from(vec![
         Span::raw("run.conf"),
-        Span::styled(dirty, Style::default().fg(Color::Yellow)),
+        Span::styled(dirty, Style::default().fg(DRACULA_YELLOW)),
     ]));
     f.render_widget(status, chunks[2]);
+
+    let back = Paragraph::new(Span::styled(
+        "Esc: back to dashboard",
+        Style::default().fg(DRACULA_COMMENT),
+    ));
+    let back_area = Rect {
+        x: chunks[0].x,
+        y: chunks[2].y.saturating_add(1),
+        width: chunks[0].width,
+        height: 1,
+    };
+    f.render_widget(back, back_area);
 }
 
 /* ---------------------------------------------------------------- */
@@ -426,6 +500,6 @@ fn draw_logs(f: &mut Frame<'_>, area: Rect, app: &App) {
                 .borders(Borders::ALL)
                 .title(format!("Logs ({total} lines)")),
         )
-        .style(Style::default().fg(Color::White));
+        .style(Style::default().fg(DRACULA_FG));
     f.render_widget(list, area);
 }

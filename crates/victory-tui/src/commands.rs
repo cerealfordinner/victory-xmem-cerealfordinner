@@ -16,7 +16,6 @@ pub enum CommandStatus {
 /// A handle to a command in flight. The app polls `rx` for completion and
 /// locks `output` each frame to drain newly produced log lines.
 pub struct CommandHandle {
-    pub kind: crate::app::CommandKind,
     pub rx: mpsc::Receiver<(crate::app::CommandKind, CommandStatus)>,
     /// Shared output buffer: the command thread pushes lines here as they
     /// arrive; the app drains them each frame into its log.
@@ -36,7 +35,7 @@ impl CommandHandle {
             let _ = tx.send((kind, status));
         });
 
-        Self { kind, rx, output }
+        Self { rx, output }
     }
 
     /// Non-blocking poll: returns Some when the command has finished.

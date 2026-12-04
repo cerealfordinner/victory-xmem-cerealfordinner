@@ -29,7 +29,6 @@ pub struct PendingCommand {
     pub running: bool,
     pub finished: bool,
     pub status: CommandStatus,
-    pub output: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -279,7 +278,6 @@ impl App {
             running: true,
             finished: false,
             status: CommandStatus::Running,
-            output: Vec::new(),
         });
     }
 
@@ -373,6 +371,13 @@ fn detect_gpu() -> Status {
                 }
             }
         }
+    }
+    Status::Missing
+}
+
+pub fn detect_fs4(root: &Path) -> Status {
+    if root.join("deps/fsr4/system32/amdxcffx64.dll").exists() {
+        return Status::Ok;
     }
     Status::Missing
 }
