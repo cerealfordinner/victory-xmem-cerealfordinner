@@ -1,8 +1,23 @@
 # Upstream PRs Analysis & Local Improvements
 
 *Generated: 2026-12-03*
+*Refreshed: 2026-12-04 (reconciled against current tree)*
 *Upstream: lobomfz/VIctory-xmem*
 *Our fork: cerealfordinner/victory-xmem-cerealfordinner*
+
+> **Status 2026-12-04.** Most items below have since merged upstream and are
+> present in the tree. Verified present: `VICTORY_SWEEP_SETTLE`,
+> `VICTORY_PAGE_YIELD_PCT`, `VICTORY_PAGES_SEEN`, `VICTORY_HW_RT_DEMOTE`,
+> `VICTORY_HW_RT_PACK`, `VICTORY_HW_RT_LEAN_BUILDER`, `VICTORY_BVH_LOOKAHEAD`,
+> `VICTORY_RECORD_PLACES`/`RANGES`, `VICTORY_CLUSTER_GUEST_LOADS`,
+> `VICTORY_UNIFORM_GUEST_LOADS`, plus `hwrt.rs`, the paging/residency and watch
+> modules, and bench tooling in `tools/`. Sections 2 and 5 are kept for history;
+> treat their "open"/"to implement" labels as stale. Still **not** in the tree:
+> the sibling-fork software-RT vars `VICTORY_REHYDRATE_PREP`, `VICTORY_RT_MISS`,
+> `VICTORY_MEMORY_PEEL`, `VICTORY_MEMORY_UINT4` (from
+> `MJ26gaming/victory-rdna4-linux-rt-MJ26`; the last is its "+3.4 fps software
+> RT" switch). Our open upstream PRs are tracked via `gh pr list --author
+> cerealfordinner --state open`.
 
 ---
 
@@ -117,7 +132,7 @@ VICTORY_BVH_LOOKAHEAD=1
 
 ---
 
-## 5. Local Implementation Opportunities
+## 5. Local Implementation Opportunities (DONE — all present in tree as of 2026-12-04)
 
 ### A. Implement `VICTORY_SWEEP_SETTLE` (from PR #354)
 **File**: `crates/victory-gpu/src/host.rs`
