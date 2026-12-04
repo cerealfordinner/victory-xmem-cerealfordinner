@@ -197,6 +197,52 @@ minutes (empirical):
 The route and sample count varied. "Min 5 s" is the worst 5-second window, not a
 per-frame 1% low.
 
+## Hardware ray tracing
+
+With an AMD card that supports hardware ray queries (RDNA 3+, tested on RDNA 4),
+set `VICTORY_HW_RT=1` to lift the title's translated ray-tracing loops into DXIL
+`RayQuery` programs traced on the card's own RT accelerators, instead of walking
+console structures in a shader loop.
+
+Hardware ray tracing is off by default (`VICTORY_HW_RT=0`). The switch and its
+knobs:
+
+| Setting | Effect |
+|---|---|
+| `VICTORY_HW_RT` | `1`: trace with hardware ray queries (off by default) |
+| `VICTORY_HW_RT_REUSE` | `1`: drop host structures of console structures the title wrote over |
+| `VICTORY_HW_RT_PACK` | `1`: empty sparse blocks of long-lived structures and give them back |
+| `VICTORY_HW_RT_DEMOTE` | `1`: rebuild idle updatable structures as compact ones |
+
+The title's structure builder keeps running (a tap, not a replacement): its build,
+refit and copy calls are passed on, and the same triangles and instances go into
+host bottom- and top-level structures that the lifted programs trace. Diagnostics
+via `VICTORY_RT_STAMPS=rt` stamp only the ray-tracing dispatches and the host
+builds.
+
+The ported host-side ray-query machinery comes from
+[VIctory-NVIDIA PR #3706](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/3706)
+(GPL-3.0), as ported to RADV by
+[MJ26gaming/victory-rdna4-linux-rt-MJ26](https://github.com/MJ26gaming/victory-rdna4-linux-rt-MJ26);
+the lifter's exactness rules come from
+[dakisback2/VIctory-Nvidia-Linux](https://github.com/dakisback2/VIctory-Nvidia-Linux)
+and
+[Leslie-d-a/VIctory-NVIDIA-HWRT](https://github.com/Leslie-d-a/VIctory-NVIDIA-HWRT).
+
+This repository brings that work in through:
+
+- [upstream PR #374](https://github.com/lobomfz/VIctory-xmem/pull/374) — host
+  structures for hardware ray tracing and the structure-walk lifter, merged on
+  the `try/hwrt-374` branch
+- [upstream PR #397](https://github.com/lobomfz/VIctory-xmem/pull/397) and
+  [upstream PR #398](https://github.com/lobomfz/VIctory-xmem/pull/398) —
+  follow-up merges onto main
+
+Also see [#33](https://github.com/lobomfz/VIctory-xmem/issues/33) for the
+canonical 64-bit VA / lazy BVH64 mapping fix, and
+[#61](https://github.com/lobomfz/VIctory-xmem/issues/61) for ambient ray tracing
+staying opt-in (`VICTORY_AMBIENT_RT`).
+
 ## Controls
 
 A controller works, as does the keyboard while the window has focus.
