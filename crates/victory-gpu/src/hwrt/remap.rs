@@ -6,18 +6,16 @@ pub(super) const PROBES: usize = 64;
 /// Minimum slot count of the BLAS remap hash table.
 pub(super) const MIN_CAP: u32 = 4096;
 
-/// Upper bound on spare upload memory held in `HwRtManager::tables`.
-pub(super) const REMAP_TABLE_SPARE_BYTES: u64 = 16 << 20;
-
 /// Largest snapshot bucket retained inside `TableCache::snapshot`.
 pub(super) const REMAP_SNAPSHOT_MAX_BYTES: u64 = 16 << 20;
 
-/// CPU `entries` scratch ceiling before excess capacity is released on shrink.
+/// CPU scratch ceiling before excess capacity is released on shrink.
 const SCRATCH_KEEP_MAX_SLOTS: usize = 262_144;
 
-/// Remap snapshot reuse is enabled unless explicitly disabled with `=0`.
+/// Remap snapshot reuse is opt-in (`VICTORY_HW_RT_REMAP_SNAPSHOTS=1`) until
+/// live hardware RT validation supports default activation.
 pub(super) fn enabled(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_none_or(|value| value != "0")
+    value.is_some_and(|value| value == "1")
 }
 
 /// 32-bit mix matching `hash_u64` in `REMAP_HLSL`.
@@ -40,7 +38,7 @@ pub(super) fn table_cap(live_len: usize) -> u32 {
         .max(MIN_CAP as usize) as u32
 }
 
-/// Populates `entries` (cap slots of `[console_va, host_va]`) and records
+/// Populates `entries` (`cap` slots of `[console_va, host_va]`) and records
 /// indices in `live` that were inserted within [`PROBES`].
 pub(super) fn build_entries_into(
     entries: &mut Vec<[u64; 2]>,
@@ -59,7 +57,7 @@ pub(super) fn build_entries_into(
     }
 
     named.clear();
-    named.reserve(live.len().saturating_sub(named.capacity()));
+    named.reserve(live.len());
     let mask = (cap - 1) as usize;
     'live: for (i, &(key, host)) in live.iter().enumerate() {
         if key == 0 {
@@ -133,13 +131,15 @@ pub(super) struct RemapStats {
     pub(super) upload_allocs: u64,
 }
 
-/// Cached CPU entries plus the latest immutable GPU-readable snapshot by version.
+/// Cached CPU entries plus the latest complete immutable GPU-readable snapshot.
 pub(super) struct TableCache<P, R> {
     version: u64,
     cap: u32,
+    complete: bool,
     entries: Vec<[u64; 2]>,
     refs: Option<Arc<R>>,
     snapshot: Option<Arc<Snapshot<P, R>>>,
+    scratch_live: Vec<(u64, u64)>,
     scratch_named: Vec<usize>,
     pub(super) left_out: usize,
     pub(super) stats: RemapStats,
@@ -150,9 +150,11 @@ impl<P, R> Default for TableCache<P, R> {
         Self {
             version: 0,
             cap: 0,
+            complete: false,
             entries: Vec::new(),
             refs: None,
             snapshot: None,
+            scratch_live: Vec::new(),
             scratch_named: Vec::new(),
             left_out: 0,
             stats: RemapStats::default(),
@@ -161,35 +163,71 @@ impl<P, R> Default for TableCache<P, R> {
 }
 
 impl<P, R> TableCache<P, R> {
-    /// Returns a GPU-readable remap table for `version`, reusing the cached
-    /// immutable snapshot when `reuse_snapshots` is true and `version` matches.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn prepare_remap<L>(
+    /// Returns the cached immutable snapshot immediately when `reuse_snapshots` is
+    /// enabled, `version` matches, and no unmade BLASes were omitted.
+    pub(super) fn try_reuse_snapshot(
         &mut self,
         version: u64,
         reuse_snapshots: bool,
-        mut build_live: impl FnMut() -> (Vec<(u64, u64)>, L, usize),
-        mut build_refs: impl FnMut(&[usize], &L) -> R,
-        mut alloc_piece: impl FnMut(u64) -> Option<(P, u64, *mut u8, u64)>,
-        mut retire_refs: impl FnMut(Arc<R>),
-        mut retire_snapshot: impl FnMut(Arc<Snapshot<P, R>>),
     ) -> Option<RemapUse<P, R>> {
         if reuse_snapshots
+            && self.complete
             && let Some(snap) = &self.snapshot
             && snap.version == version
         {
             self.stats.snapshot_hits += 1;
             return Some(RemapUse::Shared(Arc::clone(snap)));
         }
+        None
+    }
 
-        if self.version != version || self.refs.is_none() {
-            let (live, live_aux, unmade) = build_live();
-            let cap = table_cap(live.len());
-            build_entries_into(&mut self.entries, cap, &live, &mut self.scratch_named);
-            self.left_out = live.len() - self.scratch_named.len() + unmade;
-            let refs = Arc::new(build_refs(&self.scratch_named, &live_aux));
+    /// Whether the CPU table needs to be rebuilt from the ledger.
+    pub(super) fn needs_cpu_rebuild(&self, version: u64) -> bool {
+        !self.complete || self.version != version || self.refs.is_none()
+    }
+
+    /// Populates `entries` via caller-provided `fill_live` (which fills
+    /// `(console_va, host_va)` pairs into reused scratch without cloning refs)
+    /// and returns the slice of inserted indices for selective ref cloning.
+    pub(super) fn build_entries_from_live(
+        &mut self,
+        fill_live: impl FnOnce(&mut Vec<(u64, u64)>) -> usize,
+    ) -> &[usize] {
+        self.scratch_live.clear();
+        let unmade = fill_live(&mut self.scratch_live);
+        let cap = table_cap(self.scratch_live.len());
+        build_entries_into(
+            &mut self.entries,
+            cap,
+            &self.scratch_live,
+            &mut self.scratch_named,
+        );
+        let live_len = self.scratch_live.len();
+        if self.scratch_live.capacity() > SCRATCH_KEEP_MAX_SLOTS
+            && live_len.saturating_mul(4) < self.scratch_live.capacity()
+        {
+            self.scratch_live.shrink_to(live_len.max(MIN_CAP as usize));
+        }
+        self.cap = cap;
+        self.left_out = live_len - self.scratch_named.len() + unmade;
+        self.complete = unmade == 0;
+        &self.scratch_named
+    }
+
+    /// Updates cached `refs`/version when rebuilt and uploads the current table via
+    /// the safe slice callback `alloc_and_write(&entries)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn commit_table(
+        &mut self,
+        version: u64,
+        reuse_snapshots: bool,
+        new_refs: Option<Arc<R>>,
+        mut alloc_and_write: impl FnMut(&[[u64; 2]]) -> Option<(P, u64, u64)>,
+        mut retire_refs: impl FnMut(Arc<R>),
+        mut retire_snapshot: impl FnMut(Arc<Snapshot<P, R>>),
+    ) -> Option<RemapUse<P, R>> {
+        if let Some(refs) = new_refs {
             self.version = version;
-            self.cap = cap;
             if let Some(old_refs) = self.refs.replace(refs) {
                 retire_refs(old_refs);
             }
@@ -197,19 +235,16 @@ impl<P, R> TableCache<P, R> {
                 retire_snapshot(old_snap);
             }
         }
+        if !self.complete
+            && let Some(old_snap) = self.snapshot.take()
+        {
+            retire_snapshot(old_snap);
+        }
 
         let cap = self.cap;
+        let entries = &self.entries[..cap as usize];
+        let (piece, gpu_va, bucket) = alloc_and_write(entries)?;
         let bytes = u64::from(cap) * 16;
-        let (piece, gpu_va, ptr, bucket) = alloc_piece(bytes)?;
-        // SAFETY: `alloc_piece` provides at least `bytes` (`cap * 16`) writable
-        // upload bytes at `ptr`, and `self.entries` contains `cap` `[u64; 2]` slots.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                self.entries.as_ptr(),
-                ptr.cast::<[u64; 2]>(),
-                cap as usize,
-            );
-        }
         self.stats.snapshot_misses += 1;
         self.stats.copied_bytes += bytes;
         self.stats.upload_allocs += 1;
@@ -224,9 +259,13 @@ impl<P, R> TableCache<P, R> {
                 piece,
                 refs,
             });
-            if bucket <= REMAP_SNAPSHOT_MAX_BYTES
-                && let Some(old_snap) = self.snapshot.replace(Arc::clone(&snap))
-            {
+            // Incomplete mappings (with unmade BLASes) or oversized snapshots are
+            // returned for the current remap without pinning in `TableCache`.
+            if self.complete && bucket <= REMAP_SNAPSHOT_MAX_BYTES {
+                if let Some(old_snap) = self.snapshot.replace(Arc::clone(&snap)) {
+                    retire_snapshot(old_snap);
+                }
+            } else if let Some(old_snap) = self.snapshot.take() {
                 retire_snapshot(old_snap);
             }
             Some(RemapUse::Shared(snap))
@@ -243,6 +282,44 @@ impl<P, R> TableCache<P, R> {
         }
     }
 
+    /// Convenience helper combining `try_reuse_snapshot`, `build_entries_from_live`,
+    /// and `commit_table` for tests and benchmarks.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)]
+    pub(super) fn prepare_remap<L>(
+        &mut self,
+        version: u64,
+        reuse_snapshots: bool,
+        mut build_live: impl FnMut(&mut Vec<(u64, u64)>) -> (L, usize),
+        mut build_refs: impl FnMut(&[usize], &L) -> R,
+        alloc_and_write: impl FnMut(&[[u64; 2]]) -> Option<(P, u64, u64)>,
+        mut retire_refs: impl FnMut(Arc<R>),
+        mut retire_snapshot: impl FnMut(Arc<Snapshot<P, R>>),
+    ) -> Option<RemapUse<P, R>> {
+        if let Some(hit) = self.try_reuse_snapshot(version, reuse_snapshots) {
+            return Some(hit);
+        }
+        let mut new_refs = None;
+        if self.needs_cpu_rebuild(version) {
+            let mut aux = None;
+            let named = self.build_entries_from_live(|live_buf| {
+                let (built_aux, unmade) = build_live(live_buf);
+                aux = Some(built_aux);
+                unmade
+            });
+            let built_aux = aux.as_ref()?;
+            new_refs = Some(Arc::new(build_refs(named, built_aux)));
+        }
+        self.commit_table(
+            version,
+            reuse_snapshots,
+            new_refs,
+            alloc_and_write,
+            &mut retire_refs,
+            &mut retire_snapshot,
+        )
+    }
+
     #[allow(dead_code)]
     pub(super) fn snapshot_bytes(&self) -> u64 {
         self.snapshot.as_ref().map_or(0, |snap| snap.bucket)
@@ -252,6 +329,16 @@ impl<P, R> TableCache<P, R> {
     pub(super) fn scratch_bytes(&self) -> u64 {
         (self.entries.capacity() * size_of::<[u64; 2]>()) as u64
     }
+}
+
+/// Outcome of binding a remap table lease onto a list's `RemapRun`.
+pub(super) struct BindOutcome<R> {
+    pub(super) refs: Arc<R>,
+    #[allow(dead_code)]
+    pub(super) args_written: bool,
+    #[allow(dead_code)]
+    pub(super) waited_prior: bool,
+    pub(super) same_sub_conflict: bool,
 }
 
 /// Per-list remap binding state across executions.
@@ -274,33 +361,83 @@ impl<P, R> Default for RemapRun<P, R> {
 }
 
 impl<P, R> RemapRun<P, R> {
-    /// Binds `use_table` to the list's remap step, updating indirect arguments
-    /// when needed and retiring any superseded upload pieces/snapshots/refs.
-    /// Returns `(refs, args_written, rewritten_in_flight)`.
+    /// Returns the BLAS refs currently protecting the arguments in `args`.
+    pub(super) fn current_refs(&self) -> Option<Arc<R>> {
+        if let Some(snap) = &self.snapshot {
+            Some(Arc::clone(&snap.refs))
+        } else {
+            self.refs.as_ref().map(Arc::clone)
+        }
+    }
+
+    /// Safely binds `use_table` onto this list's indirect argument storage:
+    /// - Re-executing the same immutable snapshot skips waiting and arg writes.
+    /// - Re-executing with a different table while an earlier submission (`< number`)
+    ///   is still in flight (`> finished`) waits for that prior submission *before*
+    ///   overwriting `args`.
+    /// - Duplicate occurrence of the same list within the *same* submission
+    ///   (`self.number == number`) preserves `args` and its earlier BLAS refs,
+    ///   retiring the unused lease cleanly and setting `same_sub_conflict`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn bind(
         &mut self,
         use_table: RemapUse<P, R>,
         number: u64,
         finished: u64,
+        mut wait_prior: impl FnMut(u64),
         mut write_args: impl FnMut(u64, u32),
         mut retire_piece: impl FnMut(P),
         mut retire_snapshot: impl FnMut(Arc<Snapshot<P, R>>),
         mut retire_refs: impl FnMut(Arc<R>),
-    ) -> (Arc<R>, bool, bool) {
+    ) -> BindOutcome<R> {
+        let same_shared = matches!(
+            (&use_table, &self.snapshot),
+            (RemapUse::Shared(new_snap), Some(old_snap))
+                if self.piece.is_none() && Arc::ptr_eq(old_snap, new_snap)
+        );
+        if same_shared {
+            self.number = number;
+            let refs = self
+                .current_refs()
+                .expect("same_shared guarantees snapshot");
+            return BindOutcome {
+                refs,
+                args_written: false,
+                waited_prior: false,
+                same_sub_conflict: false,
+            };
+        }
+
+        // Same-submission duplicate list: never wait (self-deadlock) and never
+        // overwrite args already scheduled in this submission.
+        if self.number != 0
+            && self.number == number
+            && let Some(refs) = self.current_refs()
+        {
+            match use_table {
+                RemapUse::Shared(snap) => retire_snapshot(snap),
+                RemapUse::Owned { piece, refs, .. } => {
+                    retire_piece(piece);
+                    retire_refs(refs);
+                }
+            }
+            return BindOutcome {
+                refs,
+                args_written: false,
+                waited_prior: false,
+                same_sub_conflict: true,
+            };
+        }
+
+        let mut waited_prior = false;
+        if self.number != 0 && self.number < number && self.number > finished {
+            wait_prior(self.number);
+            waited_prior = true;
+        }
+
         match use_table {
             RemapUse::Shared(snap) => {
-                let same = self.piece.is_none()
-                    && self
-                        .snapshot
-                        .as_ref()
-                        .is_some_and(|old| Arc::ptr_eq(old, &snap));
-                if same {
-                    self.number = number;
-                    return (Arc::clone(&snap.refs), false, false);
-                }
                 write_args(snap.gpu_va, snap.cap - 1);
-                let rewritten = self.number != 0 && self.number > finished;
                 self.number = number;
                 if let Some(old_piece) = self.piece.take() {
                     retire_piece(old_piece);
@@ -311,7 +448,12 @@ impl<P, R> RemapRun<P, R> {
                 if let Some(old_refs) = self.refs.take() {
                     retire_refs(old_refs);
                 }
-                (Arc::clone(&snap.refs), true, rewritten)
+                BindOutcome {
+                    refs: Arc::clone(&snap.refs),
+                    args_written: true,
+                    waited_prior,
+                    same_sub_conflict: false,
+                }
             }
             RemapUse::Owned {
                 piece,
@@ -320,7 +462,6 @@ impl<P, R> RemapRun<P, R> {
                 refs,
             } => {
                 write_args(gpu_va, cap - 1);
-                let rewritten = self.number != 0 && self.number > finished;
                 self.number = number;
                 if let Some(old_snap) = self.snapshot.take() {
                     retire_snapshot(old_snap);
@@ -331,7 +472,12 @@ impl<P, R> RemapRun<P, R> {
                 if let Some(old_refs) = self.refs.replace(Arc::clone(&refs)) {
                     retire_refs(old_refs);
                 }
-                (refs, true, rewritten)
+                BindOutcome {
+                    refs,
+                    args_written: true,
+                    waited_prior,
+                    same_sub_conflict: false,
+                }
             }
         }
     }
@@ -345,11 +491,12 @@ impl<P, R> RemapRun<P, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, VecDeque};
     use std::ffi::OsStr;
     use std::sync::Mutex;
 
     const BURY_LAG: u64 = 128;
+    const POOL_SPARE_LIMIT: u64 = 16 << 20;
 
     #[derive(Clone)]
     struct MockPool {
@@ -360,7 +507,10 @@ mod tests {
         spare: Vec<(u64, Vec<[u64; 2]>)>,
         spare_bytes: u64,
         live_buffers: usize,
-        retired: std::collections::VecDeque<(u64, Box<dyn Send>)>,
+        active_bytes: u64,
+        peak_active_bytes: u64,
+        upload_allocs: u64,
+        retired: VecDeque<(u64, Box<dyn Send>)>,
         next_va: u64,
     }
 
@@ -372,13 +522,16 @@ mod tests {
 
     impl Drop for MockPiece {
         fn drop(&mut self) {
-            let Some(data) = self.data.take() else { return };
+            let Some(data) = self.data.take() else {
+                return;
+            };
             let mut inner = self.pool.inner.lock().unwrap();
             inner.spare_bytes += self.bucket;
             inner.spare.push((self.bucket, data));
-            while inner.spare_bytes > REMAP_TABLE_SPARE_BYTES {
+            while inner.spare_bytes > POOL_SPARE_LIMIT {
                 let (b, _) = inner.spare.remove(0);
                 inner.spare_bytes -= b;
+                inner.active_bytes -= b;
                 inner.live_buffers -= 1;
             }
         }
@@ -395,13 +548,17 @@ mod tests {
                     spare: Vec::new(),
                     spare_bytes: 0,
                     live_buffers: 0,
-                    retired: std::collections::VecDeque::new(),
+                    active_bytes: 0,
+                    peak_active_bytes: 0,
+                    upload_allocs: 0,
+                    retired: VecDeque::new(),
                     next_va: 0x1_0000_0000,
                 })),
             }
         }
 
-        fn alloc(&self, bytes: u64) -> (MockPiece, u64, *mut u8, u64) {
+        fn alloc_and_write(&self, entries: &[[u64; 2]]) -> (MockPiece, u64, u64) {
+            let bytes = (entries.len() * 16) as u64;
             let bucket = bytes.max(64 << 10).next_power_of_two();
             let mut inner = self.inner.lock().unwrap();
             let mut data = if let Some(pos) = inner.spare.iter().rposition(|(b, _)| *b == bucket) {
@@ -410,11 +567,15 @@ mod tests {
                 buf
             } else {
                 inner.live_buffers += 1;
+                inner.upload_allocs += 1;
+                inner.active_bytes += bucket;
+                let active = inner.active_bytes;
+                inner.peak_active_bytes = inner.peak_active_bytes.max(active);
                 vec![[0u64; 2]; (bucket / 16) as usize]
             };
+            data[..entries.len()].copy_from_slice(entries);
             let gpu_va = inner.next_va;
             inner.next_va += bucket;
-            let ptr = data.as_mut_ptr().cast::<u8>();
             (
                 MockPiece {
                     bucket,
@@ -422,7 +583,6 @@ mod tests {
                     pool: self.clone(),
                 },
                 gpu_va,
-                ptr,
                 bucket,
             )
         }
@@ -474,12 +634,7 @@ mod tests {
         }
     }
 
-    fn read_piece(
-        use_table: &RemapUse<MockPiece, MockRefs>,
-        cap: u32,
-        pool: &MockPool,
-    ) -> Vec<[u64; 2]> {
-        let _ = pool;
+    fn read_piece(use_table: &RemapUse<MockPiece, MockRefs>, cap: u32) -> Vec<[u64; 2]> {
         match use_table {
             RemapUse::Shared(snap) => snap.piece.data.as_ref().unwrap()[..cap as usize].to_vec(),
             RemapUse::Owned { piece, .. } => piece.data.as_ref().unwrap()[..cap as usize].to_vec(),
@@ -487,11 +642,12 @@ mod tests {
     }
 
     #[test]
-    fn enabled_accepts_default_and_opts_out_on_zero() {
-        assert!(enabled(None));
-        assert!(enabled(Some(OsStr::new("1"))));
-        assert!(enabled(Some(OsStr::new("yes"))));
+    fn enabled_is_opt_in_requiring_one() {
+        assert!(!enabled(None));
         assert!(!enabled(Some(OsStr::new("0"))));
+        assert!(!enabled(Some(OsStr::new(""))));
+        assert!(!enabled(Some(OsStr::new("yes"))));
+        assert!(enabled(Some(OsStr::new("1"))));
     }
 
     #[test]
@@ -508,30 +664,32 @@ mod tests {
                 .prepare_remap(
                     1,
                     true,
-                    || (live.clone(), live.clone(), 0),
+                    |buf| {
+                        buf.extend_from_slice(&live);
+                        (live.clone(), 0)
+                    },
                     |named, src| MockRefs {
                         held_blases: named.iter().map(|&i| src[i].1).collect(),
                     },
-                    |bytes| Some(pool.alloc(bytes)),
+                    |entries| Some(pool.alloc_and_write(entries)),
                     |r| pool.retire_refs(sub, r),
                     |s| pool.retire_snap(sub, s),
                 )
                 .unwrap();
-            let (refs, wrote, rewritten) = run.bind(
+            let out = run.bind(
                 used,
                 sub,
                 0,
+                |_| unreachable!("no wait expected"),
                 |va, mask| args = (va, mask),
                 |p| pool.retire_piece(sub, p),
                 |s| pool.retire_snap(sub, s),
                 |r| pool.retire_refs(sub, r),
             );
-            assert_eq!(refs.held_blases.len(), 3);
-            assert!(!rewritten);
-            // Sub 1 & 2 bind a brand-new cell (`wrote == true`), while sub 3 & 4
-            // re-execute existing lists with the exact same snapshot (`wrote == false`).
-            assert_eq!(wrote, sub <= 2);
-            if wrote {
+            assert_eq!(out.refs.held_blases.len(), 3);
+            assert!(!out.waited_prior && !out.same_sub_conflict);
+            assert_eq!(out.args_written, sub <= 2);
+            if out.args_written {
                 assert_ne!(args.0, 0);
                 assert_eq!(args.1, MIN_CAP - 1);
             }
@@ -545,7 +703,209 @@ mod tests {
     }
 
     #[test]
-    fn differential_randomized_updates_and_shrinkage_match_between_modes() {
+    fn incomplete_unmade_mapping_is_not_cached_under_unchanged_version() {
+        let pool = MockPool::new();
+        let mut cache = TableCache::<MockPiece, MockRefs>::default();
+
+        // First call has unmade = 1 (e.g. deferred BLAS copy not yet ready).
+        let u1 = cache
+            .prepare_remap(
+                10,
+                true,
+                |buf| {
+                    buf.push((0x1000, 0xA000));
+                    (vec![0xA000], 1)
+                },
+                |named, src| MockRefs {
+                    held_blases: named.iter().map(|&i| src[i]).collect(),
+                },
+                |entries| Some(pool.alloc_and_write(entries)),
+                |r| pool.retire_refs(1, r),
+                |s| pool.retire_snap(1, s),
+            )
+            .unwrap();
+        assert_eq!(cache.snapshot_bytes(), 0);
+        assert_eq!(cache.stats.snapshot_hits, 0);
+        drop(u1);
+
+        // Even with the SAME ledger version (10), next call must rebuild and now sees the made BLAS.
+        let u2 = cache
+            .prepare_remap(
+                10,
+                true,
+                |buf| {
+                    buf.push((0x1000, 0xA000));
+                    buf.push((0x2000, 0xB000));
+                    (vec![0xA000, 0xB000], 0)
+                },
+                |named, src| MockRefs {
+                    held_blases: named.iter().map(|&i| src[i]).collect(),
+                },
+                |entries| Some(pool.alloc_and_write(entries)),
+                |r| pool.retire_refs(2, r),
+                |s| pool.retire_snap(2, s),
+            )
+            .unwrap();
+        assert_ne!(cache.snapshot_bytes(), 0);
+        assert_eq!(cache.stats.snapshot_misses, 2);
+        let RemapUse::Shared(s2) = u2 else {
+            panic!("expected Shared");
+        };
+        assert_eq!(s2.refs.held_blases, vec![0xA000, 0xB000]);
+
+        // Third call with same complete version hits the snapshot.
+        let u3 = cache
+            .prepare_remap(
+                10,
+                true,
+                |_| unreachable!("must hit snapshot"),
+                |_, ()| MockRefs {
+                    held_blases: Vec::new(),
+                },
+                |_| unreachable!("must hit snapshot"),
+                |r| pool.retire_refs(3, r),
+                |s| pool.retire_snap(3, s),
+            )
+            .unwrap();
+        assert_eq!(cache.stats.snapshot_hits, 1);
+        drop(u3);
+    }
+
+    #[test]
+    fn in_flight_rewrite_waits_prior_and_same_submission_duplicate_preserves_args() {
+        let pool = MockPool::new();
+        let mut cache = TableCache::default();
+        let mut run = RemapRun::default();
+        let mut args = (0u64, 0u32);
+        let log = std::cell::RefCell::new(Vec::new());
+
+        // Submission 10 binds v1.
+        let u1 = cache
+            .prepare_remap(
+                1,
+                true,
+                |b| {
+                    b.push((0x1000, 0xA000));
+                    (vec![0xA000], 0)
+                },
+                |_, s| MockRefs {
+                    held_blases: s.clone(),
+                },
+                |e| Some(pool.alloc_and_write(e)),
+                |r| pool.retire_refs(10, r),
+                |s| pool.retire_snap(10, s),
+            )
+            .unwrap();
+        let o1 = run.bind(
+            u1,
+            10,
+            5,
+            |sub| log.borrow_mut().push(format!("wait:{sub}")),
+            |va, mask| {
+                log.borrow_mut().push(format!("write:{va:#x}"));
+                args = (va, mask);
+            },
+            |p| pool.retire_piece(10, p),
+            |s| pool.retire_snap(10, s),
+            |r| pool.retire_refs(10, r),
+        );
+        assert!(o1.args_written && !o1.waited_prior && !o1.same_sub_conflict);
+        let v1_args = args;
+
+        // Same-submission duplicate list (number == 10) with changed version must NOT wait or overwrite `args`.
+        let u_dup = cache
+            .prepare_remap(
+                2,
+                true,
+                |b| {
+                    b.push((0x2000, 0xB000));
+                    (vec![0xB000], 0)
+                },
+                |_, s| MockRefs {
+                    held_blases: s.clone(),
+                },
+                |e| Some(pool.alloc_and_write(e)),
+                |r| pool.retire_refs(10, r),
+                |s| pool.retire_snap(10, s),
+            )
+            .unwrap();
+        let o_dup = run.bind(
+            u_dup,
+            10,
+            5,
+            |_| panic!("same submission must never wait"),
+            |_, _| panic!("same submission duplicate must never overwrite args"),
+            |p| pool.retire_piece(10, p),
+            |s| pool.retire_snap(10, s),
+            |r| pool.retire_refs(10, r),
+        );
+        assert!(!o_dup.args_written && !o_dup.waited_prior && o_dup.same_sub_conflict);
+        assert_eq!(args, v1_args);
+        assert_eq!(o_dup.refs.held_blases, vec![0xA000]);
+
+        // Later submission 11 with changed version while 10 is still in flight (finished = 5)
+        // MUST wait for submission 10 *before* writing args!
+        log.borrow_mut().clear();
+        let u2 = cache
+            .prepare_remap(
+                2,
+                true,
+                |b| {
+                    b.push((0x2000, 0xB000));
+                    (vec![0xB000], 0)
+                },
+                |_, s| MockRefs {
+                    held_blases: s.clone(),
+                },
+                |e| Some(pool.alloc_and_write(e)),
+                |r| pool.retire_refs(11, r),
+                |s| pool.retire_snap(11, s),
+            )
+            .unwrap();
+        let o2 = run.bind(
+            u2,
+            11,
+            5,
+            |sub| log.borrow_mut().push(format!("wait:{sub}")),
+            |va, mask| {
+                log.borrow_mut().push(format!("write:{va:#x}"));
+                args = (va, mask);
+            },
+            |p| pool.retire_piece(11, p),
+            |s| pool.retire_snap(11, s),
+            |r| pool.retire_refs(11, r),
+        );
+        assert!(o2.args_written && o2.waited_prior && !o2.same_sub_conflict);
+        {
+            let log = log.borrow();
+            assert_eq!(log[0], "wait:10");
+            assert!(log[1].starts_with("write:"));
+        }
+        assert_ne!(args, v1_args);
+
+        // Allocation failure after successful bind retains current `args` and `current_refs()`.
+        let saved_args = args;
+        let fail = cache.prepare_remap(
+            3,
+            true,
+            |b| {
+                b.push((0x3000, 0xC000));
+                (vec![0xC000], 0)
+            },
+            |_, s| MockRefs {
+                held_blases: s.clone(),
+            },
+            |_| None,
+            |r| pool.retire_refs(12, r),
+            |s| pool.retire_snap(12, s),
+        );
+        assert!(fail.is_none());
+        assert_eq!(args, saved_args);
+        assert_eq!(run.current_refs().unwrap().held_blases, vec![0xB000]);
+    }
+
+    #[test]
+    fn differential_randomized_and_sustained_streaming_reclaim_cleanly() {
         let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut next_u64 = || {
             state ^= state << 13;
@@ -563,12 +923,12 @@ mod tests {
         let mut runs_on = [RemapRun::default(), RemapRun::default()];
         let mut runs_off = [RemapRun::default(), RemapRun::default()];
 
-        for step in 1u64..=300 {
-            // Grow up to >4096 keys, stay unchanged on half of the steps, then shrink back.
+        // Exceeds BURY_LAG = 128 to exercise steady-state streaming reclamation.
+        for step in 1u64..=320 {
             let phase_change = step % 3 == 1;
             if phase_change {
                 version += 1;
-                if step < 120 {
+                if step < 150 {
                     for _ in 0..80 {
                         let c_va = ((next_u64() % 20_000) + 1) * 256;
                         let h_va = 0x1_0000_0000 + c_va;
@@ -588,11 +948,14 @@ mod tests {
                 .prepare_remap(
                     version,
                     true,
-                    || (live.clone(), live.clone(), 0),
+                    |buf| {
+                        buf.extend_from_slice(&live);
+                        (live.clone(), 0)
+                    },
                     |named, src| MockRefs {
                         held_blases: named.iter().map(|&i| src[i].1).collect(),
                     },
-                    |b| Some(pool_on.alloc(b)),
+                    |e| Some(pool_on.alloc_and_write(e)),
                     |r| pool_on.retire_refs(step, r),
                     |s| pool_on.retire_snap(step, s),
                 )
@@ -601,31 +964,34 @@ mod tests {
                 .prepare_remap(
                     version,
                     false,
-                    || (live.clone(), live.clone(), 0),
+                    |buf| {
+                        buf.extend_from_slice(&live);
+                        (live.clone(), 0)
+                    },
                     |named, src| MockRefs {
                         held_blases: named.iter().map(|&i| src[i].1).collect(),
                     },
-                    |b| Some(pool_off.alloc(b)),
+                    |e| Some(pool_off.alloc_and_write(e)),
                     |r| pool_off.retire_refs(step, r),
                     |s| pool_off.retire_snap(step, s),
                 )
                 .unwrap();
 
             let cap = table_cap(live.len());
-            let entries_on = read_piece(&use_on, cap, &pool_on);
-            let entries_off = read_piece(&use_off, cap, &pool_off);
+            let entries_on = read_piece(&use_on, cap);
+            let entries_off = read_piece(&use_off, cap);
             assert_eq!(entries_on, entries_off, "step {step} bit-exact parity");
             for &(k, v) in live.iter().take(64) {
                 assert_eq!(remap_lookup(&entries_on, k), Some(v));
             }
 
-            let mut args_on = (0u64, 0u32);
-            let mut args_off = (0u64, 0u32);
+            let finished = step.saturating_sub(2);
             let _ = runs_on[list_idx].bind(
                 use_on,
                 step,
-                step.saturating_sub(2),
-                |va, mask| args_on = (va, mask),
+                finished,
+                |_| {},
+                |_, _| {},
                 |p| pool_on.retire_piece(step, p),
                 |s| pool_on.retire_snap(step, s),
                 |r| pool_on.retire_refs(step, r),
@@ -633,33 +999,31 @@ mod tests {
             let _ = runs_off[list_idx].bind(
                 use_off,
                 step,
-                step.saturating_sub(2),
-                |va, mask| args_off = (va, mask),
+                finished,
+                |_| {},
+                |_, _| {},
                 |p| pool_off.retire_piece(step, p),
                 |s| pool_off.retire_snap(step, s),
                 |r| pool_off.retire_refs(step, r),
             );
-            pool_on.bury(step);
-            pool_off.bury(step);
-            assert!(pool_on.inner.lock().unwrap().spare_bytes <= REMAP_TABLE_SPARE_BYTES);
-            let _ = (args_on, args_off);
+            pool_on.bury(finished);
+            pool_off.bury(finished);
         }
 
-        // Verify full drain releases all retired buffers cleanly.
         drop(cache_on);
         drop(runs_on);
         pool_on.bury(10_000);
-        assert!(pool_on.inner.lock().unwrap().retired.is_empty());
-        assert!(pool_on.inner.lock().unwrap().spare_bytes <= REMAP_TABLE_SPARE_BYTES);
+        let inner = pool_on.inner.lock().unwrap();
+        assert!(inner.retired.is_empty());
+        assert!(inner.spare_bytes <= POOL_SPARE_LIMIT);
+        assert!(inner.upload_allocs < 320, "pool should reuse freed buffers");
     }
 
     #[test]
-    fn oversized_snapshot_is_not_pinned_and_alloc_failure_keeps_prior_state() {
+    fn oversized_snapshot_is_not_pinned_in_cache() {
         let pool = MockPool::new();
         let mut cache = TableCache::default();
-        let mut run = RemapRun::default();
         let large_live: Vec<(u64, u64)> = (1..=600_000u64).map(|i| (i * 256, i * 512)).collect();
-        // cap > 1M slots => bytes > 16 MiB (REMAP_SNAPSHOT_MAX_BYTES)
         let cap = table_cap(large_live.len());
         assert!(u64::from(cap) * 16 > REMAP_SNAPSHOT_MAX_BYTES);
 
@@ -667,118 +1031,19 @@ mod tests {
             .prepare_remap(
                 1,
                 true,
-                || (large_live.clone(), large_live.clone(), 0),
+                |buf| {
+                    buf.extend_from_slice(&large_live);
+                    (large_live.clone(), 0)
+                },
                 |named, src| MockRefs {
                     held_blases: named.iter().map(|&i| src[i].1).collect(),
                 },
-                |bytes| Some(pool.alloc(bytes)),
+                |e| Some(pool.alloc_and_write(e)),
                 |r| pool.retire_refs(1, r),
                 |s| pool.retire_snap(1, s),
             )
             .unwrap();
         assert_eq!(cache.snapshot_bytes(), 0);
-        let mut args = (0u64, 0u32);
-        let (_, wrote, _) = run.bind(
-            used,
-            1,
-            0,
-            |va, mask| args = (va, mask),
-            |p| pool.retire_piece(1, p),
-            |s| pool.retire_snap(1, s),
-            |r| pool.retire_refs(1, r),
-        );
-        assert!(wrote);
-        let saved_args = args;
-
-        // Allocation failure leaves existing `run` and `args` intact.
-        let fail = cache.prepare_remap(
-            2,
-            true,
-            || (vec![(0x100, 0x200)], vec![(0x100, 0x200)], 0),
-            |_, _| MockRefs {
-                held_blases: vec![0x200],
-            },
-            |_| None,
-            |r| pool.retire_refs(2, r),
-            |s| pool.retire_snap(2, s),
-        );
-        assert!(fail.is_none());
-        assert_eq!(args, saved_args);
-        assert!(run.has_snapshot());
-    }
-
-    #[test]
-    fn overlapping_submissions_and_newer_snapshots_keep_retired_refs_alive() {
-        let pool = MockPool::new();
-        let mut cache = TableCache::default();
-        let mut run = RemapRun::default();
-
-        // Submission 10 binds snapshot v1 on an in-flight list.
-        let v1_live = vec![(0x1000, 0xA000)];
-        let u1 = cache
-            .prepare_remap(
-                1,
-                true,
-                || (v1_live.clone(), v1_live.clone(), 0),
-                |named, src| MockRefs {
-                    held_blases: named.iter().map(|&i| src[i].1).collect(),
-                },
-                |b| Some(pool.alloc(b)),
-                |r| pool.retire_refs(10, r),
-                |s| pool.retire_snap(10, s),
-            )
-            .unwrap();
-        let (refs1, wrote1, rewritten1) = run.bind(
-            u1,
-            10,
-            5,
-            |_, _| {},
-            |p| pool.retire_piece(10, p),
-            |s| pool.retire_snap(10, s),
-            |r| pool.retire_refs(10, r),
-        );
-        assert!(wrote1 && !rewritten1);
-        assert_eq!(refs1.held_blases, vec![0xA000]);
-
-        // Submission 11 updates ledger to v2 while submission 10 is still in flight (`finished = 5`).
-        // Re-binding the list rewrites indirect args cleanly (`rewritten == true`) and retires v1
-        // snapshot + refs until `11 + BURY_LAG` completes.
-        let v2_live = vec![(0x2000, 0xB000)];
-        let u2 = cache
-            .prepare_remap(
-                2,
-                true,
-                || (v2_live.clone(), v2_live.clone(), 0),
-                |named, src| MockRefs {
-                    held_blases: named.iter().map(|&i| src[i].1).collect(),
-                },
-                |b| Some(pool.alloc(b)),
-                |r| pool.retire_refs(11, r),
-                |s| pool.retire_snap(11, s),
-            )
-            .unwrap();
-        let (refs2, wrote2, rewritten2) = run.bind(
-            u2,
-            11,
-            5,
-            |_, _| {},
-            |p| pool.retire_piece(11, p),
-            |s| pool.retire_snap(11, s),
-            |r| pool.retire_refs(11, r),
-        );
-        assert!(wrote2 && rewritten2);
-        assert_eq!(refs2.held_blases, vec![0xB000]);
-        assert!(pool.inner.lock().unwrap().spare_bytes == 0);
-        assert!(!pool.inner.lock().unwrap().retired.is_empty());
-
-        // Burying before `11 + BURY_LAG` must retain retired v1 snapshot/piece/refs.
-        pool.bury(11 + BURY_LAG - 1);
-        assert!(!pool.inner.lock().unwrap().retired.is_empty());
-        assert_eq!(pool.inner.lock().unwrap().spare_bytes, 0);
-
-        // Once `11 + BURY_LAG` finishes, v1 piece returns to spare pool and v1 refs drop.
-        pool.bury(11 + BURY_LAG);
-        assert!(pool.inner.lock().unwrap().retired.is_empty());
-        assert_eq!(pool.inner.lock().unwrap().spare_bytes, 64 << 10);
+        drop(used);
     }
 }

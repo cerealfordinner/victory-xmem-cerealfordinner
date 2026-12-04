@@ -856,7 +856,6 @@ struct LeasePool<T> {
     /// Size, piece, when it was given back.
     free: Vec<(u64, T, u64)>,
     free_bytes: u64,
-    spare_limit: u64,
     /// The least `free_bytes` was lately (info only).
     low: LowWater,
     /// Spare pieces let go since the start: 0 for having lain
@@ -867,17 +866,7 @@ struct LeasePool<T> {
 
 impl<T> LeasePool<T> {
     const fn new() -> Self {
-        Self::with_spare(LEASE_SPARE)
-    }
-
-    const fn with_spare(spare_limit: u64) -> Self {
-        Self {
-            free: Vec::new(),
-            free_bytes: 0,
-            spare_limit,
-            low: LowWater::new(),
-            gone: [0; 4],
-        }
+        Self { free: Vec::new(), free_bytes: 0, low: LowWater::new(), gone: [0; 4] }
     }
 
     /// The size of the piece that holds `bytes`.
@@ -921,7 +910,7 @@ impl<T> LeasePool<T> {
                 i += 1;
             }
         }
-        while self.free_bytes > self.spare_limit {
+        while self.free_bytes > LEASE_SPARE {
             let Some((i, _)) = self.free.iter().enumerate().min_by_key(|(_, (_, _, at))| *at) else { break };
             let (b, piece, _) = self.free.swap_remove(i);
             self.free_bytes -= b;
@@ -3029,11 +3018,22 @@ type CachedBlasTable = remap::TableCache<TablePiece, BlasRefs>;
 /// table's address (root SRV `t1`), its mask (root constant 1), the groups.
 const REMAP_ARGS: u64 = 24;
 
+struct RemapBuf {
+    _resource: ID3D12Resource,
+    bucket: u64,
+}
+
+impl Drop for RemapBuf {
+    fn drop(&mut self) {
+        REMAP_DIAG[4].fetch_sub(self.bucket, Ordering::Relaxed);
+    }
+}
+
 /// A piece of upload memory holding a remap table, given back to
 /// [`HwRtManager::tables`] when let go (past the submissions that read it:
 /// see [`RemapCell`]).
 struct TablePiece {
-    buffer: Option<ID3D12Resource>,
+    buffer: Option<RemapBuf>,
     gpu_va: u64,
     ptr: *mut u8,
     bucket: u64,
@@ -3047,14 +3047,14 @@ unsafe impl Sync for TablePiece {}
 
 impl Drop for TablePiece {
     fn drop(&mut self) {
-        let Some(buffer) = self.buffer.take() else { return };
-        let piece = (buffer, self.gpu_va, self.ptr as usize);
+        let Some(buf) = self.buffer.take() else { return };
+        let piece = (buf, self.gpu_va, self.ptr as usize);
         let gone = match manager() {
             Some(mgr) => mgr.tables.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, piece, now_ms()),
             None => vec![piece],
         };
-        for (buffer, ..) in gone {
-            retire_resource(buffer);
+        for (buf, ..) in gone {
+            retire(buf);
         }
     }
 }
@@ -3080,9 +3080,13 @@ unsafe impl Sync for ArgsAt {}
 /// memory, or larger than their host structure's buffer): each a loss,
 /// counted.
 static NOT_DONE: AtomicU64 = AtomicU64::new(0);
-/// Remap tables written again for a run of their list while an earlier run
-/// of it may still be on the card (it may read the later table).
+/// Remap tables written again within the same submission when a duplicate
+/// list appears (`same_sub_conflict`); earlier executions' args are preserved.
 static REMAP_REWRITTEN: AtomicU64 = AtomicU64::new(0);
+/// Remap snapshot diagnostics: 0 hits, 1 misses, 2 copied bytes, 3 new upload
+/// buffer allocations, 4 retained table bytes (live + cached + spare + retired),
+/// 5 spare pool takes, 6 microseconds in `write_table`.
+static REMAP_DIAG: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// A queue of our own for the empty build a new host TLAS gets before
 /// anything can name it; waited for.
@@ -3221,7 +3225,7 @@ struct HwRtManager {
     zero_table: ID3D12Resource,
     /// Upload memory for remap tables ([`TablePiece`]): buffer, GPU address,
     /// mapping.
-    tables: Mutex<LeasePool<(ID3D12Resource, u64, usize)>>,
+    tables: Mutex<LeasePool<(RemapBuf, u64, usize)>>,
     /// The tap's map: console address to host structure, as the title's
     /// calls come ([`TapEntry`]).
     registry: RwLock<AddressMap<u64, TapEntry>>,
@@ -3499,8 +3503,11 @@ pub(crate) fn report_line(frames: f64) {
             (leases.free_bytes, leases.by_bucket(), leases.low.read(now_ms()), leases.gone, idle)
         };
         let idle_tables = mgr.tables.lock().unwrap_or_else(|e| e.into_inner()).trim(now_ms());
-        for buffer in idle.into_iter().chain(idle_tables.into_iter().map(|(buffer, ..)| buffer)) {
+        for buffer in idle {
             retire_resource(buffer);
+        }
+        for (buf, ..) in idle_tables {
+            retire(buf);
         }
         let k = |i: usize| COST[i].load(Ordering::Relaxed);
         tracing::info!(
@@ -3902,6 +3909,20 @@ pub(crate) fn report_line(frames: f64) {
     } else {
         tracing::info!("{line}");
     }
+    let hits = REMAP_DIAG[0].load(Ordering::Relaxed);
+    let misses = REMAP_DIAG[1].load(Ordering::Relaxed);
+    if hits + misses > 0 {
+        tracing::info!(
+            "hardware RT remap table: {} snapshot hits, {} misses ({} MB copied), {} upload allocations ({} pool reuses), {:.1} MB retained (live+cached+spare+retired), {} ms in write_table",
+            hits,
+            misses,
+            REMAP_DIAG[2].load(Ordering::Relaxed) >> 20,
+            REMAP_DIAG[3].load(Ordering::Relaxed),
+            REMAP_DIAG[5].load(Ordering::Relaxed),
+            REMAP_DIAG[4].load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0),
+            REMAP_DIAG[6].load(Ordering::Relaxed) / 1000,
+        );
+    }
 }
 
 fn create_default_buffer(
@@ -4167,7 +4188,7 @@ impl HwRtManager {
             tlas_floor,
             remap_sig,
             zero_table,
-            tables: Mutex::new(LeasePool::with_spare(remap::REMAP_TABLE_SPARE_BYTES)),
+            tables: Mutex::new(LeasePool::new()),
             registry: RwLock::new(AddressMap::new(freed_index_on())),
             ledger: Mutex::new(Ledger::new()),
             blas_table: Mutex::new(CachedBlasTable::default()),
@@ -5264,8 +5285,16 @@ impl HwRtManager {
             ledger.event(&Event::Set { va, placed });
             named
         };
-        let old = std::mem::replace(&mut *dest.refs.lock().unwrap_or_else(|e| e.into_inner()), named);
-        if let Some(old) = old {
+        let replace = {
+            let mut guard = dest.refs.lock().unwrap_or_else(|e| e.into_inner());
+            let same = match (&*guard, &named) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if same { None } else { Some(std::mem::replace(&mut *guard, named)) }
+        };
+        if let Some(Some(old)) = replace {
             retire(old);
         }
         STATS[13].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -5274,67 +5303,74 @@ impl HwRtManager {
     /// Writes the remap table of the ledger's BLASes (made again in cached
     /// memory only when they changed) into upload memory of its own, and its
     /// address and mask into the remap's indirect arguments at `args`. The
-    /// piece and the BLASes it names are kept in `cell` for this run of the
-    /// list (the last run's go past the submissions that may read them).
-    /// The BLASes it names; `None` if no memory (counted; the arguments keep
-    /// naming what they named, which is alive).
+    /// piece/snapshot and the BLASes it names are kept in `cell` for this run
+    /// of the list (prior runs in flight are waited for before mutating `args`).
+    /// On upload allocation failure, retains `cell`'s existing `BlasRefs` so
+    /// whatever table `args` still names stays alive.
     fn write_table(&self, ledger: &Ledger<Arc<HostAs>>, args: ArgsAt, cell: &RemapCell) -> Option<Arc<BlasRefs>> {
+        let started = std::time::Instant::now();
+        let reuse = remap_snapshots_on();
         // NOTE: `#374` (`VICTORY_HW_RT_NAMED`) attaches a unique per-remap stamp
-        // after the entries and must pass `reuse_snapshots = false` when active.
+        // after the entries and must pass `reuse = false` when stamps are active.
         let use_table = {
             let mut cached = self.blas_table.lock().unwrap_or_else(|e| e.into_inner());
-            let reuse_snapshots = remap_snapshots_on();
-            cached.prepare_remap(
-                ledger.version,
-                reuse_snapshots,
-                || {
-                    let mut live = Vec::new();
+            if let Some(hit) = cached.try_reuse_snapshot(ledger.version, reuse) {
+                REMAP_DIAG[0].fetch_add(1, Ordering::Relaxed);
+                Some(hit)
+            } else {
+                let mut new_refs = None;
+                if cached.needs_cpu_rebuild(ledger.version) {
                     let mut hosts = Vec::new();
-                    // (A BLAS reaches the ledger only through a build or copy whose
-                    // translation made its buffer: one without is a bug, left out.)
-                    let mut unmade = 0;
-                    ledger.map.visit(|&c_va, entry| {
-                        if entry.blas && c_va != 0 {
-                            match entry.host.mem() {
-                                Some(mem) => {
-                                    live.push((c_va, mem.gpu_va));
-                                    hosts.push(mem.kept.clone());
+                    let named = cached.build_entries_from_live(|live| {
+                        let mut unmade = 0;
+                        ledger.map.visit(|&c_va, entry| {
+                            if entry.blas && c_va != 0 {
+                                match entry.host.mem() {
+                                    Some(mem) => {
+                                        live.push((c_va, mem.gpu_va));
+                                        hosts.push(&mem.kept);
+                                    }
+                                    None => unmade += 1,
                                 }
-                                None => unmade += 1,
                             }
-                        }
+                        });
+                        unmade
                     });
-                    (live, hosts, unmade)
-                },
-                |named, hosts| BlasRefs {
-                    held: named.iter().map(|&i| hosts[i].clone()).collect(),
-                },
-                |bytes| {
-                    let Some(piece) = self.table_piece(bytes) else {
-                        NOT_DONE.fetch_add(1, Ordering::Relaxed);
-                        static SAID: AtomicU64 = AtomicU64::new(0);
-                        if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
-                            tracing::error!("hwrt: no upload memory for a remap table (a bug; counted)");
-                        }
-                        return None;
-                    };
-                    let (gpu_va, ptr, bucket) = (piece.gpu_va, piece.ptr, piece.bucket);
-                    Some((piece, gpu_va, ptr, bucket))
-                },
-                retire,
-                retire,
-            )
-        }?;
+                    let held = named.iter().map(|&i| hosts[i].clone()).collect();
+                    new_refs = Some(Arc::new(BlasRefs { held }));
+                }
+                let committed = cached.commit_table(
+                    ledger.version,
+                    reuse,
+                    new_refs,
+                    |entries| self.write_table_piece(entries),
+                    retire,
+                    retire,
+                );
+                if committed.is_some() {
+                    REMAP_DIAG[1].fetch_add(1, Ordering::Relaxed);
+                }
+                committed
+            }
+        };
+        let Some(use_table) = use_table else {
+            // Preserve `BlasRefs` for whatever table `args` still names after OOM.
+            let preserved = cell.0.lock().unwrap_or_else(|e| e.into_inner()).current_refs();
+            REMAP_DIAG[6].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            return preserved;
+        };
         // (Inside the submission: the newest number begun is its own.)
         let (number, finished) = crate::host::submissions();
         let mut run = cell.0.lock().unwrap_or_else(|e| e.into_inner());
-        let (refs, _, rewritten) = run.bind(
+        let out = run.bind(
             use_table,
             number,
             finished,
+            crate::host::wait_submission,
             |gpu_va, mask| unsafe {
                 // SAFETY: `args` is the remap's `REMAP_ARGS` bytes of upload
-                // memory, which the list keeps while its steps live.
+                // memory, kept while this list is active; `bind` already waited
+                // for any prior in-flight execution referencing these args.
                 args.0.cast::<u64>().write_unaligned(gpu_va);
                 args.0.add(8).cast::<u32>().write_unaligned(mask);
             },
@@ -5342,26 +5378,48 @@ impl HwRtManager {
             retire,
             retire,
         );
-        if rewritten {
+        if out.same_sub_conflict {
             REMAP_REWRITTEN.fetch_add(1, Ordering::Relaxed);
         }
-        Some(refs)
+        REMAP_DIAG[6].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        Some(out.refs)
     }
 
-    /// A piece of upload memory of at least `bytes` for a remap table.
-    fn table_piece(&self, bytes: u64) -> Option<TablePiece> {
-        let bucket = LeasePool::<ID3D12Resource>::bucket(bytes);
+    /// Allocates or reuses a piece of upload memory for `entries` and copies
+    /// them safely before handing `(piece, gpu_va, bucket)` to [`remap::TableCache`].
+    fn write_table_piece(&self, entries: &[[u64; 2]]) -> Option<(TablePiece, u64, u64)> {
+        let bytes = std::mem::size_of_val(entries) as u64;
+        let bucket = LeasePool::<RemapBuf>::bucket(bytes);
         let spare = self.tables.lock().unwrap_or_else(|e| e.into_inner()).take(bucket, now_ms());
-        let (buffer, gpu_va, ptr) = match spare {
-            Some(piece) => piece,
+        let (buf, gpu_va, ptr) = match spare {
+            Some(piece) => {
+                REMAP_DIAG[5].fetch_add(1, Ordering::Relaxed);
+                piece
+            }
             None => {
-                let (buffer, ptr) = host()?.upload_buffer(bucket)?;
-                // SAFETY: a live resource.
-                let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
-                (buffer, gpu_va, ptr as usize)
+                let Some((resource, ptr)) = host().and_then(|h| h.upload_buffer(bucket)) else {
+                    NOT_DONE.fetch_add(1, Ordering::Relaxed);
+                    static SAID: AtomicU64 = AtomicU64::new(0);
+                    if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                        tracing::error!("hwrt: no upload memory for a remap table (a bug; counted)");
+                    }
+                    return None;
+                };
+                // SAFETY: a live resource just created by `upload_buffer`.
+                let gpu_va = unsafe { resource.GetGPUVirtualAddress() };
+                REMAP_DIAG[3].fetch_add(1, Ordering::Relaxed);
+                REMAP_DIAG[4].fetch_add(bucket, Ordering::Relaxed);
+                (RemapBuf { _resource: resource, bucket }, gpu_va, ptr as usize)
             }
         };
-        Some(TablePiece { buffer: Some(buffer), gpu_va, ptr: ptr as *mut u8, bucket })
+        let ptr = ptr as *mut u8;
+        // SAFETY: `bucket >= bytes == entries.len() * 16`, and `ptr` points to a
+        // freshly taken or created write-combined upload buffer of `bucket` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(entries.as_ptr(), ptr.cast::<[u64; 2]>(), entries.len());
+        }
+        REMAP_DIAG[2].fetch_add(bytes, Ordering::Relaxed);
+        Some((TablePiece { buffer: Some(buf), gpu_va, ptr, bucket }, gpu_va, bucket))
     }
 
     /// A lifted dispatch's step: it was given `va`'s host TLAS `serial`.
