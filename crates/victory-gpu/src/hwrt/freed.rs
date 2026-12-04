@@ -828,4 +828,27 @@ mod tests {
         assert_eq!(map.get(&0), Some(&0));
         assert_eq!(map.get(&u64::MAX), Some(&u64::MAX));
     }
+
+    #[test]
+    fn disjoint_notices_in_one_overflow_band_remove_each_key_once() {
+        const BAND: u64 = 1 << BAND_SHIFT;
+        let mut map = AddressMap::new(true);
+        for key in [0, BAND + 1, BAND + 4, BAND + 7, 2 * BAND] {
+            map.insert(key, key);
+        }
+        let spans = Spans::joined(vec![
+            (BAND, BAND + 2),
+            (BAND + 6, BAND + 8),
+            (2 * BAND, 2 * BAND + 1),
+        ]);
+        let mut evicted = Vec::new();
+        assert_eq!(map.invalidate(&spans, |va, _, _| evicted.push(va)), 3);
+        evicted.sort_unstable();
+        assert_eq!(evicted, [BAND + 1, BAND + 7, 2 * BAND]);
+        assert_eq!(map.len(), 2);
+        *map.get_mut(&(BAND + 4)).unwrap() = 12;
+        assert_eq!(map.remove(&(BAND + 4)), Some(12));
+        assert_eq!(map.insert(2 * BAND, 11), None);
+        assert_eq!(map.get(&(2 * BAND)), Some(&11));
+    }
 }
