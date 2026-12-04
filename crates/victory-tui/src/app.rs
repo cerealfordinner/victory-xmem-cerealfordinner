@@ -4,6 +4,7 @@ use crossterm::event::KeyCode;
 use std::path::{Path, PathBuf};
 
 /// One of the top-level screens.
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Screen {
     Dashboard,
@@ -38,11 +39,13 @@ pub enum CommandKind {
     Setup,
     Build,
     Run,
+    #[allow(dead_code)]
     Update,
 }
 
 pub struct App {
     pub root: PathBuf,
+    #[allow(dead_code)]
     pub screen: Screen,
     pub pending: Option<PendingCommand>,
 

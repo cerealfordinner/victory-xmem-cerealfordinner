@@ -1,4 +1,4 @@
-use crate::app::{App, CommandKind, Status, detect_fs4};
+use crate::app::{App, Status, detect_fs4};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -19,7 +19,6 @@ const DRACULA_RED: Color = Color::Rgb(255, 85, 85);
 const DRACULA_YELLOW: Color = Color::Rgb(241, 250, 140);
 const DRACULA_PURPLE: Color = Color::Rgb(189, 147, 249);
 const DRACULA_PINK: Color = Color::Rgb(255, 121, 198);
-const DRACULA_ORANGE: Color = Color::Rgb(255, 184, 108);
 const DRACULA_COMMENT: Color = Color::Rgb(98, 114, 164);
 const DRACULA_SELECTION: Color = Color::Rgb(68, 71, 90);
 
@@ -28,16 +27,18 @@ pub fn draw(f: &mut Frame<'_>, app: &App) {
 }
 
 fn draw_ui(f: &mut Frame<'_>, app: &App) {
-    // Paint the whole screen with the Dracula background.
-    let bg = ratatui::widgets::Paragraph::new("")
-        .block(Block::default().style(Style::default().bg(DRACULA_BG)));
-    f.render_widget(bg, f.size());
+    // Clear the entire screen with the Dracula background color first so
+    // nothing leaks from previous frames (this fixes the neon/flicker).
+    f.render_widget(
+        ratatui::widgets::Clear,
+        f.size(),
+    );
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3), // header
-            Constraint::Min(0),    // item list + progress bars
+            Constraint::Min(0),    // item list
             Constraint::Length(12), // command output
             Constraint::Length(1), // footer
         ])
@@ -67,7 +68,10 @@ fn draw_header(f: &mut Frame<'_>, area: Rect, app: &App) {
             };
             Span::styled(
                 format!(" {} {} ", sym, label),
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(color)
+                    .bg(DRACULA_BG)
+                    .add_modifier(Modifier::BOLD),
             )
         })
         .collect();
@@ -80,7 +84,10 @@ fn draw_header(f: &mut Frame<'_>, area: Rect, app: &App) {
             .add_modifier(Modifier::BOLD),
     );
 
-    let header_block = Block::default().borders(Borders::ALL).title(title);
+    let header_block = Block::default()
+        .borders(Borders::ALL)
+        .title(title)
+        .style(Style::default().bg(DRACULA_BG));
     f.render_widget(&header_block, area);
 
     let inner = header_block.inner(area);
@@ -91,85 +98,72 @@ fn draw_header(f: &mut Frame<'_>, area: Rect, app: &App) {
         width: chips_width as u16,
         height: inner.height,
     };
-    f.render_widget(Paragraph::new(Line::from(spans)), chips_area);
+    f.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(DRACULA_BG)),
+        chips_area,
+    );
 }
 
 fn draw_list(f: &mut Frame<'_>, area: Rect, app: &App) {
-    // Each item: label + description + progress bar
+    // Each item: label + description
     let items = [
         (
             "Setup",
             "./setup.sh — deps, dlls, mesa, vkd3d, wine, prefix, victory",
             app.setup_done,
-            CommandKind::Setup,
         ),
         (
             "Build",
             "./build.sh — cargo build --release",
             app.build_done,
-            CommandKind::Build,
         ),
         (
             "Game",
             "run.conf configured (GAME=path)",
             app.game_configured,
-            CommandKind::None,
         ),
         (
             "GPU",
             "AMD card detected",
             app.gpu_amd,
-            CommandKind::None,
         ),
         (
             "FSR4",
             "./setup.sh fsr4 — optional",
             detect_fs4(&app.root),
-            CommandKind::None,
         ),
         (
             "Play",
             "./run.sh play — launch the game",
             Status::Unknown,
-            CommandKind::Run,
         ),
     ];
 
     let list_items: Vec<ListItem> = items
         .iter()
         .enumerate()
-        .map(|(i, (label, desc, status, _kind))| {
-            let (sym, color, _pct) = match status {
-                Status::Ok => ("✓", DRACULA_GREEN, 1000),
-                Status::Missing => ("✗", DRACULA_RED, 0),
-                Status::Unknown => ("?", DRACULA_YELLOW, 500),
+        .map(|(_i, (label, desc, status))| {
+            let (sym, color) = match status {
+                Status::Ok => ("✓", DRACULA_GREEN),
+                Status::Missing => ("✗", DRACULA_RED),
+                Status::Unknown => ("?", DRACULA_YELLOW),
             };
 
-            let selected = app.list_selected == i;
-            let _bar_style = if selected {
-                Style::default().fg(DRACULA_SELECTION).bg(color)
-            } else {
-                Style::default().fg(color).bg(DRACULA_SELECTION)
-            };
+            let lines = vec![Line::from(vec![
+                Span::styled(
+                    format!(" {sym} {label:<10} "),
+                    Style::default()
+                        .fg(color)
+                        .bg(DRACULA_BG)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    *desc,
+                    Style::default().fg(DRACULA_COMMENT).bg(DRACULA_BG),
+                ),
+            ])];
 
-            let lines = vec![
-                Line::from(vec![
-                    Span::styled(
-                        format!(" {sym} {label:<10} "),
-                        Style::default()
-                            .fg(color)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(*desc, Style::default().fg(DRACULA_COMMENT)),
-                ]),
-                Line::from(""),
-            ];
-
-            ListItem::new(lines).style(if selected {
-                Style::default().bg(DRACULA_SELECTION)
-            } else {
-                Style::default().bg(DRACULA_BG)
-            })
+            ListItem::new(lines).style(Style::default().bg(DRACULA_BG))
         })
         .collect();
 
@@ -182,7 +176,7 @@ fn draw_list(f: &mut Frame<'_>, area: Rect, app: &App) {
                 .borders(Borders::ALL)
                 .title(Span::styled(
                     "Commands (j/k ↑/↓ navigate, space/enter run)",
-                    Style::default().fg(DRACULA_CYAN),
+                    Style::default().fg(DRACULA_CYAN).bg(DRACULA_BG),
                 )),
         )
         .style(Style::default().fg(DRACULA_FG).bg(DRACULA_BG))
@@ -221,7 +215,7 @@ fn draw_command_panel(f: &mut Frame<'_>, area: Rect, app: &App) {
         .take(visible_height)
         .map(|l| ListItem::new(Line::from(Span::styled(
             l,
-            Style::default().fg(DRACULA_FG),
+            Style::default().fg(DRACULA_FG).bg(DRACULA_BG),
         ))))
         .collect();
 
@@ -229,9 +223,12 @@ fn draw_command_panel(f: &mut Frame<'_>, area: Rect, app: &App) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(Span::styled(title, Style::default().fg(DRACULA_CYAN))),
+                .title(Span::styled(
+                    title,
+                    Style::default().fg(DRACULA_CYAN).bg(DRACULA_BG),
+                )),
         )
-        .style(Style::default().fg(DRACULA_FG));
+        .style(Style::default().fg(DRACULA_FG).bg(DRACULA_BG));
     f.render_widget(list, area);
 
     if running {
@@ -252,7 +249,10 @@ fn draw_command_panel(f: &mut Frame<'_>, area: Rect, app: &App) {
         if spin_area.width > 0 && spin_area.height > 0 && spin_area.x < f.size().width && spin_area.y < f.size().height {
             let spin = Paragraph::new(Span::styled(
                 format!("{spinner} running"),
-                Style::default().fg(DRACULA_PINK).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(DRACULA_PINK)
+                    .bg(DRACULA_BG)
+                    .add_modifier(Modifier::BOLD),
             ));
             f.render_widget(spin, spin_area);
         }
@@ -260,8 +260,13 @@ fn draw_command_panel(f: &mut Frame<'_>, area: Rect, app: &App) {
 }
 
 fn draw_footer(f: &mut Frame<'_>, area: Rect) {
-    let block = Block::default().borders(Borders::ALL);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .style(Style::default().bg(DRACULA_BG));
     f.render_widget(&block, area);
     let inner = block.inner(area);
-    f.render_widget(Paragraph::new(INSTRUCTIONS), inner);
+    f.render_widget(
+        Paragraph::new(INSTRUCTIONS).style(Style::default().bg(DRACULA_BG)),
+        inner,
+    );
 }
