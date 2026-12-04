@@ -543,7 +543,7 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
     }
     REACHED.store(reached, Ordering::Relaxed);
     let default_bytes = reached
-        .saturating_sub(CARD_KEPT_FOR_HOST)
+        .saturating_sub(card_kept_for_host())
         .max(CARD_FOR_TITLE_AT_LEAST);
     let limit = std::env::var("VICTORY_UM_CARD_MB")
         .ok()
@@ -1947,6 +1947,9 @@ pub(crate) fn line() -> Option<String> {
         tracing::info!("{line}");
     }
     if let Some(line) = residency::line() {
+        tracing::info!("{line}");
+    }
+    if let Some(line) = residency::reads_line() {
         tracing::info!("{line}");
     }
     // (No lock of ours is held here; the census takes the textures' table

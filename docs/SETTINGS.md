@@ -35,6 +35,10 @@ choices or the accepted range.
 | `VICTORY_ASK_AHEAD_SCOPED` | unset | 0, 1 | Opt in to holding only the ranges queried by standalone write-watch batches. Whole-submission queries keep their existing full-range hold |
 | `VICTORY_BAKE_SOURCES_ONLY` | unset | 0, 1 | Prepare a decoration bake's named textures and skip the broad pre-bake queue pass only for a complete recognized binding layout with successful preparation. Experimental. Missing inputs or failed preparation retain the broad pass |
 
+### Offline user
+
+Set `VICTORY_GAMERTAG` in `run.conf` to change the local display name returned by the user API. The value accepts 1–15 printable ASCII bytes (quote it if it contains spaces); unset, empty or invalid values use `Player`. This does not change the local user ID or an Xbox account. Restart the game after changing it.
+
 ### Input and audio
 
 | Setting | Default | Values | Effect |

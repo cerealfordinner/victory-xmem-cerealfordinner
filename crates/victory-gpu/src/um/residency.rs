@@ -99,7 +99,6 @@ static PRESENT_US: AtomicU64 = AtomicU64::new(0);
 // What follows down to `Bucket` is for the log alone (`Paged::note`): nothing
 // that moves pages reads it.
 /// The bits of a page's note that say how it came to the card.
-#[allow(dead_code)]
 const ORIGIN: u8 = 3;
 /// The pool was opened on the card with the page in it.
 const OPENED: u8 = 0;
@@ -1676,7 +1675,7 @@ pub(super) fn line() -> Option<String> {
         ""
     };
     Some(format!(
-        "page residency: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up ({} of them seen by the card, never touched by the CPU), {} down cold, {} down for room, {} down when the processor touched them ({} within two seconds of promotion), {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {:.1} s moving; last pass {} us; {} pages wait for room; {} down by cap exchange; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
+        "page residency: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up ({} of them seen by the card, never touched by the CPU), {} down cold, {} down for room, {} down when the processor touched them ({} within two seconds of promotion), {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {:.1} s moving; of the pages that came to the card {} were in pools opened there, {} went up never touched by the processor, {} after the processor's mapping was taken and watched and {} back up in write-combined pools, and a touch of the processor's or a read of ours brought down {}, {}, {} and {} of them; the card's reads marked {} pages in the last tick, {:.0} a tick over {} ticks ({} of them busy); last pass {} us; {} pages wait for room; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
         card * K64 >> 20,
         pages * K64 >> 20,
         get().and_then(|um| um.vram).map_or(0, |v| v.1 >> 20),
@@ -1691,9 +1690,20 @@ pub(super) fn line() -> Option<String> {
         n[STRUCK],
         n[NOT_PLACED],
         n[MOVE_MICROS] as f64 / 1e6,
+        up[OPENED as usize],
+        up[UNTOUCHED as usize],
+        up[WATCHED as usize],
+        up[COMBINED as usize],
+        back[OPENED as usize],
+        back[UNTOUCHED as usize],
+        back[WATCHED as usize],
+        back[COMBINED as usize],
+        LAST_HEATED.load(Ordering::Relaxed),
+        n[HEATED] as f64 / ticks.max(1) as f64,
+        ticks,
+        BUSY_TICKS.load(Ordering::Relaxed),
         n[PASS_MICROS],
         n[HELD_BACK],
-        n[DOWN_EXCHANGE],
     ))
 }
 
@@ -1709,4 +1719,155 @@ pub(crate) fn benchmark_room_mib() -> Option<u64> {
         return None;
     }
     get()?.vram.map(|(_, room)| room >> 20)
+}
+
+/// A second line after [`line`]: the pages on the card by what is known of
+/// the card's reads of them ([`Bucket`]), in all and for each pool of 4 MiB
+/// and more.
+pub(super) fn reads_line() -> Option<String> {
+    use std::fmt::Write;
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let pools = POOLS.read().unwrap_or_else(|e| e.into_inner());
+    let mut text = String::new();
+    let mut all = [0usize; 4];
+    for (id, paged) in pools.iter().enumerate() {
+        let Some(paged) = paged else {
+            continue;
+        };
+        let mut n = [0usize; 4];
+        for index in 0..paged.pages() {
+            if let Some(bucket) = bucket_of(paged, index) {
+                n[bucket as usize] += 1;
+            }
+        }
+        for (sum, n) in all.iter_mut().zip(n) {
+            *sum += n;
+        }
+        if paged.pages() >= 64 {
+            let _ = write!(
+                text,
+                " {id}{}:{}/{}/{}/{}",
+                if paged.combined.load(Ordering::Relaxed) {
+                    "w"
+                } else {
+                    ""
+                },
+                (n[0] * K64) >> 20,
+                (n[1] * K64) >> 20,
+                (n[2] * K64) >> 20,
+                (n[3] * K64) >> 20,
+            );
+        }
+    }
+    Some(format!(
+        "page residency, the card's reads of the pages on the card: {} MB marked as read since they came there, {} MB never marked but pointed at by address, {} MB shown at a title address and neither, {} MB shown at no title address; pools (the same four, MB):{text}",
+        (all[0] * K64) >> 20,
+        (all[1] * K64) >> 20,
+        (all[2] * K64) >> 20,
+        (all[3] * K64) >> 20,
+    ))
+}
+
+/// For the log: the title memory of the textures the host writes
+/// (`textures`: address and bytes of each, from
+/// `crate::resource::host_written_memory`), each 64 KiB page once: how much
+/// of it is on the card, how much of that lies under no title buffer, and
+/// how much of that again nothing marked as read and nothing pointed the
+/// card at ([`Bucket::Neither`]).
+///
+/// Locks: [`POOLS`] to copy the table, let go before the pages are walked;
+/// then, a page at a time and alone, the title buffers' table for reading
+/// (`crate::shadow::in_buffer`, `small_buffer_in`).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(super) fn behind_line(textures: &[(usize, usize)]) -> Option<String> {
+    use std::fmt::Write;
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let pools: Vec<Option<Arc<Paged>>> = POOLS.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut seen = vec![0u64; PAGES / 64];
+    // Pages of each pool: on the card, of them under no buffer, of those
+    // neither marked nor pointed at.
+    let mut by_pool = vec![[0usize; 3]; pools.len()];
+    let (mut bytes, mut merged, mut outside, mut heated) = (0u64, 0usize, 0usize, 0usize);
+    let mut pool_pages = std::collections::HashSet::new();
+    let mut shared = 0usize;
+    for &(at, len) in textures {
+        bytes += len as u64;
+        for page in super::pages(at, len) {
+            let bit = 1u64 << (page % 64);
+            if seen[page / 64] & bit != 0 {
+                continue;
+            }
+            seen[page / 64] |= bit;
+            merged += 1;
+            let found = forward(page).and_then(|(id, index)| {
+                let paged = pools.get(id)?.as_ref()?;
+                (index < paged.pages()).then_some((id, paged, index))
+            });
+            let Some((id, paged, index)) = found else {
+                outside += 1;
+                continue;
+            };
+            // A pool's page shown at several title addresses is one page of
+            // memory (the first run counted 2,588 MB in a pool of 710 MB).
+            if !pool_pages.insert((id, index)) {
+                shared += 1;
+                continue;
+            }
+            let Some(bucket) = bucket_of(paged, index) else {
+                continue;
+            };
+            by_pool[id][0] += 1;
+            if bucket == Bucket::Heated {
+                heated += 1;
+            }
+            // A buffer of more than a page that lies over some of this one
+            // holds its first byte or its last; a smaller one is looked for.
+            let start = (page << 16) as u64;
+            let under = crate::shadow::in_buffer(start, 1).is_some()
+                || crate::shadow::in_buffer(start + K64 as u64 - 1, 1).is_some()
+                || crate::shadow::small_buffer_in(start, K64 as u64, K64 as u64);
+            if !under {
+                by_pool[id][1] += 1;
+                if bucket == Bucket::Neither {
+                    by_pool[id][2] += 1;
+                }
+            }
+        }
+    }
+    let mut text = String::new();
+    let mut all = [0usize; 3];
+    for (id, n) in by_pool.iter().enumerate() {
+        for (sum, n) in all.iter_mut().zip(n) {
+            *sum += n;
+        }
+        if n[0] * K64 >> 20 != 0 {
+            let combined = pools[id]
+                .as_ref()
+                .is_some_and(|p| p.combined.load(Ordering::Relaxed));
+            let _ = write!(
+                text,
+                " {id}{}:{}/{}/{}",
+                if combined { "w" } else { "" },
+                n[0] * K64 >> 20,
+                n[1] * K64 >> 20,
+                n[2] * K64 >> 20,
+            );
+        }
+    }
+    Some(format!(
+        "title memory behind host-written textures: {} textures, {} MB of title memory in {} MB of pages ({} MB of them outside the paged pools, not looked at; {} MB of them the same pool page shown at another address, counted once), on the card {} MB (pages merged), {} MB of that marked as read by the card, of them under no title buffer {} MB, of those never marked as read and never pointed at by address {} MB (windows and records have no lookup by address: a page the card reads through one counts as pointed at); pools (MB on the card/under no buffer/of those never marked nor pointed at):{text}",
+        textures.len(),
+        bytes >> 20,
+        merged * K64 >> 20,
+        outside * K64 >> 20,
+        shared * K64 >> 20,
+        all[0] * K64 >> 20,
+        heated * K64 >> 20,
+        all[1] * K64 >> 20,
+        all[2] * K64 >> 20,
+    ))
 }
