@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc;
 use std::thread;
 
@@ -12,10 +13,14 @@ pub enum CommandStatus {
     Failure,
 }
 
-/// A handle to a command in flight. The app polls `rx` each frame.
+/// A handle to a command in flight. The app polls `rx` for completion and
+/// locks `output` each frame to drain newly produced log lines.
 pub struct CommandHandle {
     pub kind: crate::app::CommandKind,
-    pub rx: mpsc::Receiver<(crate::app::CommandKind, CommandStatus, Vec<String>)>,
+    pub rx: mpsc::Receiver<(crate::app::CommandKind, CommandStatus)>,
+    /// Shared output buffer: the command thread pushes lines here as they
+    /// arrive; the app drains them each frame into its log.
+    pub output: Arc<Mutex<Vec<String>>>,
 }
 
 impl CommandHandle {
@@ -23,31 +28,32 @@ impl CommandHandle {
         let (tx, rx) = mpsc::channel();
         let root = root.to_path_buf();
         let script = script.to_string();
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let output_clone = output.clone();
 
         thread::spawn(move || {
-            let (status, output) = run_blocking(&root, &script);
-            let _ = tx.send((kind, status, output));
+            let status = run_blocking(&root, &script, output_clone);
+            let _ = tx.send((kind, status));
         });
 
-        Self { kind, rx }
+        Self { kind, rx, output }
     }
 
     /// Non-blocking poll: returns Some when the command has finished.
-    pub fn try_recv(&mut self) -> Option<(CommandStatus, Vec<String>)> {
+    pub fn try_recv(&mut self) -> Option<CommandStatus> {
         match self.rx.try_recv() {
-            Ok((_, status, output)) => Some((status, output)),
+            Ok((_, status)) => Some(status),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Some((CommandStatus::Failure, Vec::new()))
+                Some(CommandStatus::Failure)
             }
         }
     }
 }
 
-/// Run the script, capturing all stdout/stderr lines into a local vector.
-fn run_blocking(root: &Path, script: &str) -> (CommandStatus, Vec<String>) {
-    let mut output: Vec<String> = Vec::new();
-
+/// Run the script, pushing each stdout/stderr line into `output` as it
+/// arrives so the UI can show it in real time.
+fn run_blocking(root: &Path, script: &str, output: Arc<Mutex<Vec<String>>>) -> CommandStatus {
     let mut parts = script.split_whitespace();
     let cmd = parts.next().unwrap_or(script);
     let args: Vec<&str> = parts.collect();
@@ -61,8 +67,8 @@ fn run_blocking(root: &Path, script: &str) -> (CommandStatus, Vec<String>) {
     {
         Ok(c) => c,
         Err(e) => {
-            output.push(format!("failed to spawn {script}: {e}"));
-            return (CommandStatus::Failure, output);
+            output.lock().unwrap().push(format!("failed to spawn {script}: {e}"));
+            return CommandStatus::Failure;
         }
     };
 
@@ -73,7 +79,7 @@ fn run_blocking(root: &Path, script: &str) -> (CommandStatus, Vec<String>) {
         let mut reader = std::io::BufReader::new(out);
         let mut line = String::new();
         while std::io::BufRead::read_line(&mut reader, &mut line).unwrap_or(0) > 0 {
-            output.push(line.trim_end().to_string());
+            output.lock().unwrap().push(line.trim_end().to_string());
             line.clear();
         }
     }
@@ -81,7 +87,7 @@ fn run_blocking(root: &Path, script: &str) -> (CommandStatus, Vec<String>) {
         let mut reader = std::io::BufReader::new(err);
         let mut line = String::new();
         while std::io::BufRead::read_line(&mut reader, &mut line).unwrap_or(0) > 0 {
-            output.push(format!("[stderr] {}", line.trim_end()));
+            output.lock().unwrap().push(format!("[stderr] {}", line.trim_end()));
             line.clear();
         }
     }
@@ -96,12 +102,14 @@ fn run_blocking(root: &Path, script: &str) -> (CommandStatus, Vec<String>) {
             }
         });
 
-    // Cap output size.
-    while output.len() > 5000 {
-        output.remove(0);
+    // Cap buffer size.
+    let mut out = output.lock().unwrap();
+    while out.len() > 5000 {
+        out.remove(0);
     }
+    drop(out);
 
-    (status, output)
+    status
 }
 
 /// Check whether a `um-*.scope` systemd user unit is active (a run is in progress).

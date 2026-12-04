@@ -265,7 +265,8 @@ impl App {
         });
     }
 
-    /// Called each frame to check whether a spawned command has finished.
+    /// Called each frame to check whether a spawned command has finished and
+    /// to drain any newly produced log lines into the app's log.
     pub fn poll_command(&mut self) {
         let Some(pending) = self.pending.as_mut() else {
             return;
@@ -273,15 +274,24 @@ impl App {
         let Some(handle) = pending.handle.as_mut() else {
             return;
         };
+
+        // Drain any newly produced output lines into the log so the UI shows
+        // them in real time while the command is still running.
+        if let Ok(mut out) = handle.output.try_lock() {
+            let new_lines: Vec<String> = out.drain(..).collect();
+            drop(out);
+            if !new_lines.is_empty() {
+                self.log_lines.extend(new_lines);
+            }
+        }
+
         if !pending.running {
             return;
         }
-        if let Some((status, output)) = handle.try_recv() {
+        if let Some(status) = handle.try_recv() {
             pending.running = false;
             pending.finished = true;
             pending.status = status;
-            pending.output = output.clone();
-            self.log_lines.extend(output);
             self.needs_refresh = true;
 
             // Auto-refresh status after a setup/build/update so the dashboard
