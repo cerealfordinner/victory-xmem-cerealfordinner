@@ -43,6 +43,7 @@ const DLL: &str = "amd_fidelityfx_framegeneration_dx12.dll";
 const OK: u32 = 0;
 const RUNTIME_ERROR: u32 = 3;
 const ML_PREFIX: &str = "4.";
+const ML_NEEDS: &str = "the prefix must report Windows 11 (./setup.sh win11) and amdxc64.dll must have MLFG support (./setup.sh fsr4 with GE-Proton 11, Proton-EM or proton-cachyos)";
 
 // FidelityFX SDK v2.4.0: ffx_api.h, ffx_framegeneration.h, ffx_api_dx12.h
 // and dx12/ffx_api_framegeneration_dx12.h.
@@ -402,6 +403,7 @@ pub(crate) fn hud_tag() -> &'static str {
     match (enabled(), ARMED.load(Ordering::Relaxed)) {
         (false, _) => "FG:OFF",
         (true, false) => "FG:IDLE",
+        (true, true) if ml_active() && ML_NO_POSE.load(Ordering::Relaxed) => "FG:ML-NOCAM",
         (true, true) if ml_active() => "FG:ML",
         (true, true) if direct() => "FG:DIRECT",
         (true, true) => "FG:ON",
@@ -426,6 +428,7 @@ static DIRECT_CONFIGURED: AtomicBool = AtomicBool::new(false);
 static DIRECT_REFUSED: AtomicBool = AtomicBool::new(false);
 static ML_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ML_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+static ML_NO_POSE: AtomicBool = AtomicBool::new(false);
 
 /// The live generator is the driver's ML one (mode 4, until it falls back).
 pub(crate) fn ml_active() -> bool {
@@ -1051,6 +1054,7 @@ impl Presentation {
         let pose = if ml_active() {
             DIRECT_STATS[if input.pose.is_some() { POSE } else { NO_POSE }]
                 .fetch_add(1, Ordering::Relaxed);
+            ML_NO_POSE.store(input.pose.is_none(), Ordering::Relaxed);
             static MISSING: Mutex<camera::MissingCameraWarning> =
                 Mutex::new(camera::MissingCameraWarning {
                     misses: 0,
@@ -1225,9 +1229,7 @@ impl Presentation {
             log_providers(self.api.query, device.as_raw());
             let id = ml_provider(self.api.query, device.as_raw());
             if id.is_none() {
-                ml_unavailable(
-                    "the device offers none; the prefix must report Windows 11 (./setup.sh win11)",
-                );
+                ml_unavailable(&format!("the device offers none; {ML_NEEDS}"));
             }
             id
         } else {
@@ -1287,7 +1289,10 @@ impl Presentation {
                 }));
             }
             Err(code) if ml.is_some() => {
-                ml_unavailable(&format!("creating its context failed with code {code}"));
+                // A Windows 10 prefix lists a "4.0.1 *" generator whose create fails with 6.
+                ml_unavailable(&format!(
+                    "creating its context failed with code {code}; {ML_NEEDS}"
+                ));
                 self.renew(chain, device, key);
             }
             Err(code) => {

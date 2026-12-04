@@ -283,14 +283,26 @@ step_victory() {
 }
 
 step_fsr4() {
-  local bridge=${PROTON:+$PROTON/files/lib/wine/x86_64-windows/amdxc64.dll}
-  local proton
-  # The Proton env.sh found first: it may be none of Steam's own.
-  for proton in "$PROTON_DIR" "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" "$HOME"/.local/share/Steam/steamapps/common/Proton*; do
-    if [ -n "$bridge" ]; then break; fi
-    if [ -f "$proton/files/lib/wine/x86_64-windows/amdxc64.dll" ]; then bridge=$proton/files/lib/wine/x86_64-windows/amdxc64.dll; fi
+  local bridge="" proton dll
+  local -a protons
+  if [ -n "${PROTON:-}" ]; then
+    protons=("$PROTON")
+  else
+    mapfile -t protons < <(ls -d /usr/share/steam/compatibilitytools.d/*/ "$HOME"/.local/share/Steam/compatibilitytools.d/*/ 2>/dev/null | sort -Vr)
+    protons=("$PROTON_DIR" "${protons[@]}" "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" "$HOME"/.local/share/Steam/steamapps/common/Proton*)
+  fi
+  for proton in "${protons[@]}"; do
+    dll=$proton/files/lib/wine/x86_64-windows/amdxc64.dll
+    [ -f "$dll" ] || continue
+    [ -n "$bridge" ] || bridge=$dll
+    # Only shims with the MLFG patch let amdxcffx64 offer the ML generator.
+    if grep -aq UpdateFfxApiProviderEx "$dll"; then bridge=$dll; break; fi
   done
   if [ ! -f "$bridge" ]; then echo "amdxc64.dll comes from proton: point at one with PROTON=/path/to/proton"; exit 1; fi
+  echo "amdxc64.dll from $bridge"
+  if ! grep -aq UpdateFfxApiProviderEx "$bridge"; then
+    echo "warning: this amdxc64.dll can't expose ML frame generation (VICTORY_FIDELITYFX_FRAMEGEN=4 falls back to 3.x); use GE-Proton 11, Proton-EM 10.0-33+ or proton-cachyos (PROTON=/path/to/proton)"
+  fi
   fetch "${FSR4[@]}" "$deps/fsr4/amd_fidelityfx_upscaler_dx12.dll"
   fetch "${FSR4_FG[@]}" "$deps/fsr4/amd_fidelityfx_framegeneration_dx12.dll"
   if ! echo "${FSR4_DRIVER[1]}  $deps/fsr4/system32/amdxcffx64.dll" | sha256sum -c --status 2>/dev/null; then
