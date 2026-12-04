@@ -1,6 +1,5 @@
-use std::collections::{BTreeMap, HashMap, btree_map, hash_map::Entry};
+use std::collections::HashMap;
 use std::hash::Hash;
-use std::ops::Deref;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -118,175 +117,185 @@ impl AddressKey for (u64, u32, i32) {
     }
 }
 
-/// Address blocks bound the amount of key data shifted by most mutations.
-/// An isolated address costs one ordered entry and no separate allocation.
+/// A shard contains a disjoint residue class of 1 MiB guest-address blocks.
+/// Point lookups still hash exactly once. An address range can only touch
+/// the shards named by its blocks, including when the slot numbers wrap.
 const BLOCK_SHIFT: u32 = 20;
+const SHARDS: usize = 1024;
+const MASK_WORDS: usize = SHARDS / u64::BITS as usize;
 
-enum Bucket<K> {
-    Single(K),
-    Many(Vec<K>),
+fn shard_at(address: u64) -> usize {
+    ((address >> BLOCK_SHIFT) as usize) & (SHARDS - 1)
 }
 
-impl<K: AddressKey> Bucket<K> {
-    fn keys(&self) -> &[K] {
-        match self {
-            Self::Single(key) => std::slice::from_ref(key),
-            Self::Many(keys) => keys,
+fn shard_mask(spans: &Spans) -> [u64; MASK_WORDS] {
+    let mut mask = [0; MASK_WORDS];
+    for &(lo, hi) in spans.as_slice() {
+        if lo >= hi {
+            continue;
+        }
+        let count = ((hi - 1) >> BLOCK_SHIFT) - (lo >> BLOCK_SHIFT) + 1;
+        if count >= SHARDS as u64 {
+            return [u64::MAX; MASK_WORDS];
+        }
+        let mut start = shard_at(lo);
+        let mut left = count as usize;
+        while left > 0 {
+            let bit = start % 64;
+            let take = left.min(64 - bit);
+            mask[start / 64] |= (u64::MAX >> (64 - take)) << bit;
+            start = (start + take) & (SHARDS - 1);
+            left -= take;
         }
     }
-
-    fn insert(&mut self, key: K) {
-        match self {
-            Self::Single(first) => {
-                let pair = if *first < key {
-                    [*first, key]
-                } else {
-                    [key, *first]
-                };
-                *self = Self::Many(pair.to_vec());
-            }
-            Self::Many(keys) if keys.last().is_some_and(|&last| last < key) => keys.push(key),
-            Self::Many(keys) => keys.insert(keys.partition_point(|&other| other < key), key),
-        }
-    }
-
-    fn remove(&mut self, key: &K) -> bool {
-        match self {
-            Self::Single(only) => {
-                debug_assert!(*only == *key);
-                true
-            }
-            Self::Many(keys) => {
-                let at = keys
-                    .binary_search(key)
-                    .expect("RT address index out of sync");
-                keys.remove(at);
-                keys.is_empty()
-            }
-        }
-    }
+    mask
 }
 
-struct AddressIndex<K> {
-    blocks: BTreeMap<u64, Bucket<K>>,
+fn shards_in(mask: [u64; MASK_WORDS]) -> impl Iterator<Item = usize> {
+    mask.into_iter().enumerate().flat_map(|(word, mut bits)| {
+        std::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            Some(word * 64 + bit)
+        })
+    })
 }
 
-impl<K: AddressKey> AddressIndex<K> {
-    fn new() -> Self {
-        Self {
-            blocks: BTreeMap::new(),
-        }
-    }
-
-    fn insert(&mut self, key: K) {
-        match self.blocks.entry(key.address() >> BLOCK_SHIFT) {
-            btree_map::Entry::Vacant(slot) => {
-                slot.insert(Bucket::Single(key));
-            }
-            btree_map::Entry::Occupied(mut slot) => slot.get_mut().insert(key),
-        }
-    }
-
-    fn remove(&mut self, key: &K) {
-        let btree_map::Entry::Occupied(mut slot) = self.blocks.entry(key.address() >> BLOCK_SHIFT)
-        else {
-            unreachable!("RT address index out of sync");
-        };
-        if slot.get_mut().remove(key) {
-            slot.remove();
-        }
-    }
-
-    fn range(&self, lo: u64, hi: u64) -> impl Iterator<Item = K> + '_ {
-        self.blocks
-            .range((lo >> BLOCK_SHIFT)..=((hi - 1) >> BLOCK_SHIFT))
-            .flat_map(move |(_, bucket)| {
-                let keys = bucket.keys();
-                let first = keys.partition_point(|key| key.address() < lo);
-                let end = keys.partition_point(|key| key.address() < hi);
-                keys[first..end].iter().copied()
-            })
-    }
-
-    fn trim(&mut self, spans: &Spans) {
-        self.blocks.retain(|_, bucket| {
-            let keys = bucket.keys();
-            let (first, last) = (keys[0].address(), keys[keys.len() - 1].address());
-            if spans.containing(first).is_some_and(|(_, hi)| last < hi) {
-                return false;
-            }
-            if spans.overlaps(first, last)
-                && let Bucket::Many(keys) = bucket
-            {
-                keys.retain(|key| spans.containing(key.address()).is_none());
-                return !keys.is_empty();
-            }
-            true
-        });
-    }
-}
-
-/// Keep the hash table's lookup and iteration paths. Only new or removed
-/// keys affect the optional ordered index. Both live under the caller's lock.
-pub(super) struct AddressMap<K, V> {
+struct Shard<K, V> {
     map: HashMap<K, V>,
-    keys: Option<AddressIndex<K>>,
+    /// Conservative inclusive address bounds. Deletion need not shrink
+    /// them; they are reset when the shard gets its next first entry.
+    first: u64,
+    last: u64,
 }
 
-impl<K, V> Deref for AddressMap<K, V> {
-    type Target = HashMap<K, V>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.map
+impl<K: AddressKey, V> Shard<K, V> {
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        let address = key.address();
+        if self.map.is_empty() {
+            self.first = address;
+            self.last = address;
+        } else {
+            self.first = self.first.min(address);
+            self.last = self.last.max(address);
+        }
+        self.map.insert(key, value)
     }
+
+    fn invalidate(&mut self, spans: &Spans, removed: &mut impl FnMut(u64, &V, Span)) -> usize {
+        if self.map.is_empty() {
+            return 0;
+        }
+        if let Some(span) = spans
+            .containing(self.first)
+            .filter(|&(_, hi)| self.last < hi)
+        {
+            let before = self.map.len();
+            for (key, value) in self.map.drain() {
+                removed(key.address(), &value, span);
+            }
+            return before;
+        }
+        if spans.overlaps(self.first, self.last) {
+            invalidate(&mut self.map, spans, |key| key.address(), removed)
+        } else {
+            0
+        }
+    }
+}
+
+/// All values live in one table. The indexed layout partitions that table
+/// by address instead of maintaining a second copy of its keys.
+pub(super) struct AddressMap<K, V>(Layout<K, V>);
+
+enum Layout<K, V> {
+    Flat(HashMap<K, V>),
+    Sharded(Box<[Shard<K, V>]>),
 }
 
 impl<K: AddressKey, V> AddressMap<K, V> {
     pub(super) fn new(indexed: bool) -> Self {
-        Self {
-            map: HashMap::new(),
-            keys: indexed.then(AddressIndex::new),
+        Self(if indexed {
+            Layout::Sharded(
+                (0..SHARDS)
+                    .map(|_| Shard {
+                        map: HashMap::new(),
+                        first: 0,
+                        last: 0,
+                    })
+                    .collect(),
+            )
+        } else {
+            Layout::Flat(HashMap::new())
+        })
+    }
+
+    pub(super) fn get(&self, key: &K) -> Option<&V> {
+        match &self.0 {
+            Layout::Flat(map) => map.get(key),
+            Layout::Sharded(shards) => shards[shard_at(key.address())].map.get(key),
         }
     }
 
     pub(super) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        self.map.get_mut(key)
+        self.table_mut(key).get_mut(key)
     }
 
     pub(super) fn insert(&mut self, key: K, value: V) -> Option<V> {
-        let Some(keys) = &mut self.keys else {
-            return self.map.insert(key, value);
-        };
-        match self.map.entry(key) {
-            Entry::Occupied(mut entry) => Some(entry.insert(value)),
-            Entry::Vacant(entry) => {
-                keys.insert(key);
-                entry.insert(value);
-                None
-            }
+        match &mut self.0 {
+            Layout::Flat(map) => map.insert(key, value),
+            Layout::Sharded(shards) => shards[shard_at(key.address())].insert(key, value),
         }
     }
 
     pub(super) fn remove(&mut self, key: &K) -> Option<V> {
-        let value = self.map.remove(key)?;
-        if let Some(keys) = &mut self.keys {
-            keys.remove(key);
+        self.table_mut(key).remove(key)
+    }
+
+    fn table_mut(&mut self, key: &K) -> &mut HashMap<K, V> {
+        match &mut self.0 {
+            Layout::Flat(map) => map,
+            Layout::Sharded(shards) => &mut shards[shard_at(key.address())].map,
         }
-        Some(value)
+    }
+
+    #[allow(dead_code)] // Also used by the portable benchmark.
+    pub(super) fn len(&self) -> usize {
+        match &self.0 {
+            Layout::Flat(map) => map.len(),
+            Layout::Sharded(shards) => shards.iter().map(|shard| shard.map.len()).sum(),
+        }
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        let (flat, shards) = match &self.0 {
+            Layout::Flat(map) => (Some(map), &[][..]),
+            Layout::Sharded(shards) => (None, shards.as_ref()),
+        };
+        flat.into_iter()
+            .flatten()
+            .chain(shards.iter().flat_map(|shard| &shard.map))
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &V> {
+        self.iter().map(|(_, value)| value)
     }
 
     pub(super) fn keys_in(&self, (lo, hi): Span) -> Vec<K> {
         if lo >= hi {
             return Vec::new();
         }
-        if let Some(keys) = &self.keys {
-            keys.range(lo, hi).collect()
-        } else {
-            self.map
-                .keys()
-                .copied()
-                .filter(|key| lo <= key.address() && key.address() < hi)
-                .collect()
+        let inside = |key: &K| lo <= key.address() && key.address() < hi;
+        match &self.0 {
+            Layout::Flat(map) => map.keys().copied().filter(inside).collect(),
+            Layout::Sharded(shards) => shards_in(shard_mask(&Spans::One((lo, hi))))
+                .map(|slot| &shards[slot])
+                .filter(|shard| lo <= shard.last && shard.first < hi)
+                .flat_map(|shard| shard.map.keys().copied().filter(inside))
+                .collect(),
         }
     }
 
@@ -295,43 +304,21 @@ impl<K: AddressKey, V> AddressMap<K, V> {
         spans: &Spans,
         mut removed: impl FnMut(u64, &V, Span),
     ) -> usize {
-        let Some(keys) = &mut self.keys else {
-            return invalidate(&mut self.map, spans, |key| key.address(), removed);
-        };
-        let mut candidates = Vec::new();
-        let before = self.map.len();
-        // A sparse range avoids inspecting unrelated slots. With many
-        // victims, one sequential pass beats removing every key separately.
-        let mut sparse_left = (before / 16).max(64);
-        for &(lo, hi) in spans.as_slice() {
-            if lo >= hi {
-                continue;
-            }
-            candidates.extend(keys.range(lo, hi).take(sparse_left + 1));
-            if candidates.len() > sparse_left {
-                self.invalidate_dense(spans, removed);
-                break;
-            }
-            sparse_left -= candidates.len();
-            for key in candidates.drain(..) {
-                let value = self.map.remove(&key).expect("RT address index out of sync");
-                keys.remove(&key);
-                removed(key.address(), &value, (lo, hi));
-            }
+        match &mut self.0 {
+            Layout::Flat(map) => invalidate(map, spans, |key| key.address(), removed),
+            Layout::Sharded(shards) => shards_in(shard_mask(spans))
+                .map(|slot| shards[slot].invalidate(spans, &mut removed))
+                .sum(),
         }
-        before - self.map.len()
     }
+}
 
-    fn invalidate_dense(&mut self, spans: &Spans, removed: impl FnMut(u64, &V, Span)) {
-        // If a retirement callback unwinds, fall back to hash-only lookups
-        // on this table. Never retain a possibly stale address index.
-        let mut keys = self
-            .keys
-            .take()
-            .expect("dense RT eviction requires an address index");
-        invalidate(&mut self.map, spans, |key| key.address(), removed);
-        keys.trim(spans);
-        self.keys = Some(keys);
+#[cfg(test)]
+impl<K: AddressKey, V> std::ops::Index<&K> for AddressMap<K, V> {
+    type Output = V;
+
+    fn index(&self, key: &K) -> &V {
+        self.get(key).expect("no entry found for key")
     }
 }
 
@@ -566,22 +553,18 @@ mod tests {
                 4 => {
                     let hi = lo.saturating_add(16);
                     let mut expected = scanned.keys_in((lo, hi));
+                    let mut actual = indexed.keys_in((lo, hi));
                     expected.sort_unstable();
-                    assert_eq!(indexed.keys_in((lo, hi)), expected);
+                    actual.sort_unstable();
+                    assert_eq!(actual, expected);
                 }
                 _ => assert_eq!(indexed.insert(key, step), scanned.insert(key, step)),
             }
-            assert_eq!(indexed.map, scanned.map);
-            assert_eq!(
-                indexed
-                    .keys
-                    .as_ref()
-                    .unwrap()
-                    .blocks
-                    .values()
-                    .map(|b| b.keys().len())
-                    .sum::<usize>(),
-                indexed.len()
+            assert_eq!(indexed.len(), scanned.len());
+            assert!(
+                scanned
+                    .iter()
+                    .all(|(key, value)| indexed.get(key) == Some(value))
             );
         }
     }
@@ -593,11 +576,13 @@ mod tests {
             index.insert(key, key);
         }
         assert_eq!(index.invalidate(&Spans::One((3, 4)), |_, _, _| {}), 3);
-        assert!(index.contains_key(&(4, 0, i32::MIN)));
+        assert!(index.get(&(4, 0, i32::MIN)).is_some());
         let mut flips = AddressMap::new(true);
         flips.insert((3, 0, false), 0);
         flips.insert((3, 0, true), 1);
-        assert_eq!(flips.keys_in((3, 4)), [(3, 0, false), (3, 0, true)]);
+        let mut keys = flips.keys_in((3, 4));
+        keys.sort_unstable();
+        assert_eq!(keys, [(3, 0, false), (3, 0, true)]);
     }
 
     #[test]
@@ -629,10 +614,17 @@ mod tests {
                 a.sort_unstable();
                 b.sort_unstable();
                 assert_eq!(a, b);
-                assert_eq!(indexed.map, scanned.map);
+                assert_eq!(indexed.len(), scanned.len());
+                assert!(
+                    scanned
+                        .iter()
+                        .all(|(key, value)| indexed.get(key) == Some(value))
+                );
                 let mut expected = scanned.keys_in((0, 1024));
+                let mut actual = indexed.keys_in((0, 1024));
                 expected.sort_unstable();
-                assert_eq!(indexed.keys_in((0, 1024)), expected);
+                actual.sort_unstable();
+                assert_eq!(actual, expected);
             }
         }
     }
@@ -661,13 +653,49 @@ mod tests {
             removed,
             scanned.invalidate(&Spans::joined(ranges.to_vec()), |_, _, _| {})
         );
-        assert_eq!(indexed.map, scanned.map);
-        let mut kept = scanned.keys_in((0, 10 * BLOCK));
-        kept.sort_unstable();
-        assert_eq!(indexed.keys_in((0, 10 * BLOCK)), kept);
-        assert_eq!(
-            indexed.keys_in((BLOCK, BLOCK + 2)),
-            [(BLOCK + 1, 0, i32::MIN), (BLOCK + 1, 0, 0)]
+        assert_eq!(indexed.len(), scanned.len());
+        assert!(
+            scanned
+                .iter()
+                .all(|(key, value)| indexed.get(key) == Some(value))
         );
+        let mut kept = scanned.keys_in((0, 10 * BLOCK));
+        let mut actual = indexed.keys_in((0, 10 * BLOCK));
+        kept.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(actual, kept);
+        let mut edge = indexed.keys_in((BLOCK, BLOCK + 2));
+        edge.sort_unstable();
+        assert_eq!(edge, [(BLOCK + 1, 0, i32::MIN), (BLOCK + 1, 0, 0)]);
+    }
+
+    #[test]
+    fn wrapped_shards_do_not_collect_unrelated_addresses() {
+        const BLOCK: u64 = 1 << BLOCK_SHIFT;
+        const CYCLE: u64 = BLOCK * SHARDS as u64;
+        let mut map = AddressMap::new(true);
+        for key in [
+            0,
+            CYCLE - 1,
+            CYCLE,
+            CYCLE + 48,
+            2 * CYCLE,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            map.insert(key, key);
+        }
+        let spans = Spans::joined(vec![(CYCLE - 1, CYCLE + 1), (u64::MAX - 1, u64::MAX)]);
+        let mut removed = Vec::new();
+        assert_eq!(map.invalidate(&spans, |va, _, _| removed.push(va)), 3);
+        removed.sort_unstable();
+        assert_eq!(removed, [CYCLE - 1, CYCLE, u64::MAX - 1]);
+        assert_eq!(
+            map.invalidate(&Spans::One((1, 2 * CYCLE + 1)), |_, _, _| {}),
+            2
+        );
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get(&0), Some(&0));
+        assert_eq!(map.get(&u64::MAX), Some(&u64::MAX));
     }
 }
