@@ -255,19 +255,24 @@ static FIXED_VRAM: AtomicU64 = AtomicU64::new(0);
 /// The card's memory the CPU reaches (`card_memory`).
 static REACHED: AtomicU64 = AtomicU64::new(0);
 
-/// VRAM the host side keeps for itself; the rest can hold title memory
-/// (VICTORY_CARD_KEPT_MB, MiB; default 12288).
+/// The card's memory the host keeps for its own (texture pool, staging,
+/// targets): `VICTORY_CARD_KEPT_MB` (2048 MiB up to the card's), else
+/// [`CARD_KEPT_FOR_HOST`]. On a 16 GB card the default leaves the title about
+/// 4 GB of the card; less kept gives the title's pages more room on the card
+/// and the texture pool less (Claude Opus 5.5, CGBJ-078).
+const CARD_KEPT_FOR_HOST: u64 = 12 << 30;
+const CARD_FOR_TITLE_AT_LEAST: u64 = 1 << 30;
+
 fn card_kept_for_host() -> u64 {
     static KEPT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *KEPT.get_or_init(|| {
         std::env::var("VICTORY_CARD_KEPT_MB")
             .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .map(|mb| mb << 20)
-            .unwrap_or(12 << 30)
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb >= 2048)
+            .map_or(CARD_KEPT_FOR_HOST, |mb| mb << 20)
     })
 }
-const CARD_FOR_TITLE_AT_LEAST: u64 = 1 << 30;
 
 const PAGES: usize = 1 << 21;
 static COVER: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
