@@ -54,26 +54,17 @@ pub struct App {
     pub run_active: bool,
     pub needs_refresh: bool,
 
-    /// Scrolled log text for the Logs screen / command output pane.
+    /// Scrolled log text for the command output pane.
     pub log_lines: Vec<String>,
-    pub log_scroll: usize,
-
-    /// Scroll offset for the command output panel (dashboard/setup/run).
-    /// Auto-resets to 0 when new output arrives so it follows the bottom.
     pub command_scroll: usize,
 
-    /// Settings editor state (run.conf).
-    pub settings_text: String,
-    pub settings_dirty: bool,
-    pub settings_path: PathBuf,
+    /// Index of the selected item in the command list.
+    pub list_selected: usize,
 }
 
 impl App {
     pub fn new() -> Result<Self> {
         let root = std::env::current_dir()?;
-        let settings_path = root.join("run.conf");
-        let settings_text = std::fs::read_to_string(&settings_path)
-            .unwrap_or_else(|_| "// No run.conf yet. Use Settings to configure your game folder.\n".to_string());
 
         let mut app = Self {
             root,
@@ -86,11 +77,8 @@ impl App {
             run_active: false,
             needs_refresh: true,
             log_lines: Vec::new(),
-            log_scroll: 0,
             command_scroll: 0,
-            settings_text,
-            settings_dirty: false,
-            settings_path,
+            list_selected: 0,
         };
         app.refresh_status()?;
         Ok(app)
@@ -108,20 +96,7 @@ impl App {
     }
 
     pub fn handle_key(&mut self, code: KeyCode) -> Result<bool> {
-        // Scroll the command output panel (j/k) on any screen that shows it.
-        match code {
-            KeyCode::Char('j') | KeyCode::Down => {
-                self.command_scroll = self.command_scroll.saturating_add(1);
-                return Ok(false);
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.command_scroll = self.command_scroll.saturating_sub(1);
-                return Ok(false);
-            }
-            _ => {}
-        }
-
-        // If a command is running, only let the user quit back to the dashboard.
+        // If a command is running, only allow quitting to cancel it.
         if self.pending.as_ref().map_or(false, |p| p.running) {
             match code {
                 KeyCode::Char('q') | KeyCode::Esc => {
@@ -133,143 +108,56 @@ impl App {
             return Ok(false);
         }
 
-        match self.screen {
-            Screen::Dashboard => self.handle_dashboard(code),
-            Screen::Setup => self.handle_setup(code),
-            Screen::Run => self.handle_run(code),
-            Screen::Settings => self.handle_settings(code),
-            Screen::Logs => self.handle_logs(code),
-        }
-    }
-
-    /* ---------------------------------------------------------------- */
-    /* Dashboard                                                        */
-    /* ---------------------------------------------------------------- */
-
-    fn handle_dashboard(&mut self, code: KeyCode) -> Result<bool> {
         match code {
             KeyCode::Char('q') | KeyCode::Char('Q') => return Ok(true),
-            KeyCode::Char('1') | KeyCode::Char('s') => self.screen = Screen::Setup,
-            KeyCode::Char('2') | KeyCode::Char('r') => self.screen = Screen::Run,
-            KeyCode::Char('3') | KeyCode::Char('t') => self.screen = Screen::Settings,
-            KeyCode::Char('4') | KeyCode::Char('l') => self.screen = Screen::Logs,
-            KeyCode::Char('u') => self.start_command(CommandKind::Update),
-            KeyCode::Char('b') => self.start_command(CommandKind::Build),
-            KeyCode::Char('p') => self.start_command(CommandKind::Run),
-            KeyCode::Char('S') => self.start_command(CommandKind::Setup),
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.list_selected = self.list_selected.saturating_add(1);
+                if self.list_selected >= 6 {
+                    self.list_selected = 5;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.list_selected = self.list_selected.saturating_sub(1);
+            }
+            KeyCode::Char(' ') | KeyCode::Enter => {
+                self.trigger_selected()?;
+            }
             KeyCode::F(5) => self.refresh_status()?,
             _ => {}
         }
         Ok(false)
     }
 
-    /* ---------------------------------------------------------------- */
-    /* Setup                                                            */
-    /* ---------------------------------------------------------------- */
-
-    fn handle_setup(&mut self, code: KeyCode) -> Result<bool> {
-        match code {
-            KeyCode::Esc | KeyCode::Char('q') => self.screen = Screen::Dashboard,
-            KeyCode::Char('1') => self.start_command(CommandKind::Setup),
-            KeyCode::Char('b') => self.start_command(CommandKind::Build),
-            KeyCode::Char('f') => self.start_command(CommandKind::Setup), // fsr4 handled by setup flag below
-            _ => {}
+    fn trigger_selected(&mut self) -> Result<()> {
+        match self.list_selected {
+            0 => self.start_command(CommandKind::Setup),
+            1 => self.start_command(CommandKind::Build),
+            2 => {
+                // Game: just refresh status (run.conf editing is manual)
+                self.refresh_status()?;
+                Ok(())
+            }
+            3 => {
+                // GPU: just refresh status
+                self.refresh_status()?;
+                Ok(())
+            }
+            4 => {
+                // FSR4: run setup.sh fsr4
+                self.start_command(CommandKind::Setup)
+            }
+            5 => self.start_command(CommandKind::Run),
+            _ => Ok(()),
         }
-        Ok(false)
     }
 
-    /* ---------------------------------------------------------------- */
-    /* Run                                                              */
-    /* ---------------------------------------------------------------- */
-
-    fn handle_run(&mut self, code: KeyCode) -> Result<bool> {
-        match code {
-            KeyCode::Esc | KeyCode::Char('q') => self.screen = Screen::Dashboard,
-            KeyCode::Char('p') => self.start_command(CommandKind::Run),
-            _ => {}
-        }
-        Ok(false)
-    }
-
-    /* ---------------------------------------------------------------- */
-    /* Settings                                                         */
-    /* ---------------------------------------------------------------- */
-
-    fn handle_settings(&mut self, code: KeyCode) -> Result<bool> {
-        match code {
-            KeyCode::Esc | KeyCode::Char('q') => {
-                if self.settings_dirty {
-                    // Ask is overkill here; just return to dashboard without saving.
-                }
-                self.screen = Screen::Dashboard;
-            }
-            KeyCode::Char('s') => self.save_settings()?,
-            KeyCode::Char('r') => {
-                self.settings_text = std::fs::read_to_string(&self.settings_path)
-                    .unwrap_or_default();
-                self.settings_dirty = false;
-            }
-            KeyCode::Char(c) if c.is_ascii() => {
-                self.settings_text.push(c);
-                self.settings_dirty = true;
-            }
-            KeyCode::Backspace => {
-                self.settings_text.pop();
-                self.settings_dirty = true;
-            }
-            KeyCode::Enter => {
-                self.settings_text.push('\n');
-                self.settings_dirty = true;
-            }
-            _ => {}
-        }
-        Ok(false)
-    }
-
-    fn save_settings(&mut self) -> Result<()> {
-        std::fs::write(&self.settings_path, &self.settings_text)?;
-        self.settings_dirty = false;
-        self.refresh_status()?;
-        Ok(())
-    }
-
-    /* ---------------------------------------------------------------- */
-    /* Logs                                                             */
-    /* ---------------------------------------------------------------- */
-
-    fn handle_logs(&mut self, code: KeyCode) -> Result<bool> {
-        match code {
-            KeyCode::Esc | KeyCode::Char('q') => self.screen = Screen::Dashboard,
-            KeyCode::Char('j') | KeyCode::Down => {
-                self.log_scroll = self.log_scroll.saturating_add(1);
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.log_scroll = self.log_scroll.saturating_sub(1);
-            }
-            KeyCode::Char('G') => {
-                self.log_scroll = self.log_lines.len().saturating_sub(1);
-            }
-            KeyCode::Char('g') => self.log_scroll = 0,
-            KeyCode::Char('c') => {
-                self.log_lines.clear();
-                self.log_scroll = 0;
-            }
-            _ => {}
-        }
-        Ok(false)
-    }
-
-    /* ---------------------------------------------------------------- */
-    /* Command launching                                                */
-    /* ---------------------------------------------------------------- */
-
-    fn start_command(&mut self, kind: CommandKind) {
+    fn start_command(&mut self, kind: CommandKind) -> Result<()> {
         let script = match kind {
             CommandKind::Setup => "./setup.sh",
             CommandKind::Build => "./build.sh",
             CommandKind::Run => "./run.sh play",
             CommandKind::Update => "./update.sh",
-            CommandKind::None => return,
+            CommandKind::None => return Ok(()),
         };
 
         self.pending = Some(PendingCommand {
@@ -279,6 +167,7 @@ impl App {
             finished: false,
             status: CommandStatus::Running,
         });
+        Ok(())
     }
 
     /// Called each frame to check whether a spawned command has finished and
