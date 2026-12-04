@@ -1,0 +1,36 @@
+name: build-windows
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build victory.exe
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: cargo build --release --locked -p victory
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/victory.exe dist/victory.exe
+          Compress-Archive -Path dist/victory.exe -DestinationPath dist/victory.exe.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: victory-windows
+          path: dist/victory.exe.zip
+          if-no-files-found: error
