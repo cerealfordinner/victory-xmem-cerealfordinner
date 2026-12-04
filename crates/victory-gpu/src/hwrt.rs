@@ -7020,39 +7020,22 @@ fn freed_index_on() -> bool {
     *ON.get_or_init(|| requested() && crate::switch::on("VICTORY_HW_RT_FREED_INDEX"))
 }
 
-static FREES: Mutex<freed::Pending> = Mutex::new(freed::Pending::new());
+static FREES: freed::Gate = freed::Gate::new();
 thread_local! {
     static GATHERING_FREES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn with_pending<T>(f: impl FnOnce(&mut freed::Pending) -> T) -> T {
-    let mut pending = FREES.lock().unwrap_or_else(|e| e.into_inner());
-    f(&mut pending)
-}
-
-fn flush_frees(spans: freed::Spans) {
+fn flush_frees(spans: freed::Spans, original: &[freed::Span]) {
     // A pending range can only have been added after the manager was made.
     if let Some(mgr) = manager() {
-        invalidate_freed(mgr, spans);
-    }
-}
-
-struct RtActivity;
-impl Drop for RtActivity {
-    fn drop(&mut self) {
-        with_pending(freed::Pending::leave);
+        invalidate_freed(mgr, spans, original);
     }
 }
 
 /// Publish pending invalidations before any RT registry, cache or ledger
 /// operation can observe them. Hold no coordination lock while RT work runs.
-fn rt_activity() -> Option<RtActivity> {
-    if gathered_on() {
-        with_pending(|pending| pending.enter(flush_frees));
-        Some(RtActivity)
-    } else {
-        None
-    }
+fn rt_activity() -> Option<freed::Activity<'static>> {
+    gathered_on().then(|| FREES.enter(flush_frees))
 }
 
 /// Only used around one serialized physical page-mapping group. RT work on
@@ -7065,7 +7048,7 @@ pub fn freed_gathered<T>(f: impl FnOnce() -> T) -> T {
     impl Drop for Finish {
         fn drop(&mut self) {
             GATHERING_FREES.set(self.0);
-            with_pending(|pending| pending.flush(flush_frees));
+            FREES.flush(flush_frees);
         }
     }
     let _finish = Finish(GATHERING_FREES.replace(true));
@@ -7082,24 +7065,14 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     }
     let Some(mgr) = manager() else { return };
     let range = (at as u64, (at as u64).saturating_add(len as u64));
-    let _rt = if gathered_on() {
-        if with_pending(|pending| {
-            if GATHERING_FREES.get() && pending.gather(range) {
-                return true;
-            }
-            pending.enter(flush_frees);
-            false
-        }) {
-            return;
-        }
-        Some(RtActivity)
-    } else {
-        None
-    };
-    invalidate_freed(mgr, freed::Spans::One(range));
+    if gathered_on() && GATHERING_FREES.get() && FREES.gather(range) {
+        return;
+    }
+    let _rt = rt_activity();
+    invalidate_freed(mgr, freed::Spans::One(range), &[]);
 }
 
-fn invalidate_freed(mgr: &HwRtManager, spans: freed::Spans) {
+fn invalidate_freed(mgr: &HwRtManager, spans: freed::Spans, original: &[freed::Span]) {
     // (Diagnostics: the TLAS addresses among those dropped.)
     let mut tlases = Vec::new();
     let removed = {
@@ -7118,8 +7091,9 @@ fn invalidate_freed(mgr: &HwRtManager, spans: freed::Spans) {
         ledger.free_spans(seq, spans.clone());
         removed
     };
-    for (va, (lo, hi)) in tlases {
+    for (va, span) in tlases {
         if TLAS_FREED.first(va) {
+            let (lo, hi) = freed::first_notice(va, original).unwrap_or(span);
             tracing::info!(
                 console = format_args!("{va:#x}"),
                 freed = format_args!("{lo:#x}..{hi:#x}"),

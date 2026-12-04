@@ -1,6 +1,8 @@
 use std::collections::{BTreeSet, HashMap, hash_map::Entry};
 use std::hash::Hash;
 use std::ops::Deref;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(super) type Span = (u64, u64);
 
@@ -226,42 +228,90 @@ impl<K: AddressKey, V> AddressMap<K, V> {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Pending {
-    active: usize,
-    ranges: Vec<Span>,
+pub(super) fn first_notice(address: u64, notices: &[Span]) -> Option<Span> {
+    notices
+        .iter()
+        .copied()
+        .find(|&(lo, hi)| lo <= address && address < hi)
 }
 
-impl Pending {
+/// The high bit announces a batch; the remaining bits count active or
+/// entering RT operations. Both share one modification order.
+const PENDING: usize = 1 << (usize::BITS - 1);
+
+pub(super) struct Gate {
+    state: AtomicUsize,
+    ranges: Mutex<Vec<Span>>,
+}
+
+impl Gate {
     pub(super) const fn new() -> Self {
         Self {
-            active: 0,
-            ranges: Vec::new(),
+            state: AtomicUsize::new(0),
+            ranges: Mutex::new(Vec::new()),
         }
     }
 
-    pub(super) fn gather(&mut self, span: Span) -> bool {
-        if self.active != 0 {
+    pub(super) fn gather(&self, span: Span) -> bool {
+        if self.state.load(Ordering::Relaxed) & !PENDING != 0 {
             return false;
         }
-        self.ranges.push(span);
+        let mut ranges = self.ranges.lock().unwrap_or_else(|e| e.into_inner());
+        let claimed = self
+            .state
+            .compare_exchange(0, PENDING, Ordering::AcqRel, Ordering::Acquire);
+        if !matches!(claimed, Ok(0) | Err(PENDING)) {
+            return false;
+        }
+        // A waiter may now register, but the queue mutex keeps it from
+        // flushing until this notice is visible.
+        ranges.push(span);
         true
     }
 
-    pub(super) fn flush(&mut self, apply: impl FnOnce(Spans)) {
-        if !self.ranges.is_empty() {
-            debug_assert_eq!(self.active, 0);
-            apply(Spans::joined(std::mem::take(&mut self.ranges)));
+    pub(super) fn flush(&self, apply: impl FnOnce(Spans, &[Span])) {
+        if self.state.load(Ordering::Acquire) & PENDING == 0 {
+            return;
         }
+        let mut ranges = self.ranges.lock().unwrap_or_else(|e| e.into_inner());
+        if ranges.is_empty() {
+            return;
+        }
+        // Publish completion while still holding the queue mutex, including
+        // during unwinding. Waiters may enter only after this publication.
+        struct Clear<'a>(&'a AtomicUsize);
+        impl Drop for Clear<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_and(!PENDING, Ordering::Release);
+            }
+        }
+        let _clear = Clear(&self.state);
+        let mut original = std::mem::take(&mut *ranges);
+        let spans = match original.as_slice() {
+            &[one] => Spans::One(one),
+            _ => Spans::joined(original.clone()),
+        };
+        apply(spans, &original);
+        original.clear();
+        *ranges = original;
     }
 
-    pub(super) fn enter(&mut self, apply: impl FnOnce(Spans)) {
-        self.flush(apply);
-        self.active += 1;
+    pub(super) fn enter(&self, apply: impl FnOnce(Spans, &[Span])) -> Activity<'_> {
+        let state = self.state.fetch_add(1, Ordering::AcqRel);
+        let active = Activity(self);
+        if state & PENDING != 0 {
+            self.flush(apply);
+        }
+        active
     }
+}
 
-    pub(super) fn leave(&mut self) {
-        self.active -= 1;
+#[must_use]
+pub(super) struct Activity<'a>(&'a Gate);
+
+impl Drop for Activity<'_> {
+    fn drop(&mut self) {
+        self.0.state.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -309,19 +359,64 @@ mod tests {
 
     #[test]
     fn an_intervening_operation_flushes_and_prevents_gathering() {
-        let mut pending = Pending::default();
+        let pending = Gate::new();
         assert!(pending.gather((1, 3)));
-        pending.enter(|spans| assert_eq!(spans.containing(2), Some((1, 3))));
-        pending.enter(|_| panic!("another operation is active"));
+        let outer = pending.enter(|spans, _| assert_eq!(spans.containing(2), Some((1, 3))));
+        let inner = pending.enter(|_, _| panic!("another operation is active"));
         assert!(!pending.gather((3, 5)));
-        pending.leave();
+        drop(inner);
         assert!(!pending.gather((3, 5)));
-        pending.leave();
+        drop(outer);
         assert!(pending.gather((3, 5)));
-        pending.flush(|spans| {
+        pending.flush(|spans, _| {
             assert_eq!(spans.containing(2), None);
             assert_eq!(spans.containing(3), Some((3, 5)));
         });
+    }
+
+    #[test]
+    fn pending_flush_keeps_the_first_original_notice_for_diagnostics() {
+        let gate = Gate::new();
+        for notice in [(5, 15), (10, 20), (1, 5)] {
+            assert!(gate.gather(notice));
+        }
+        gate.flush(|spans, original| {
+            assert_eq!(spans.containing(10), Some((1, 20)));
+            assert_eq!(first_notice(10, original), Some((5, 15)));
+            assert_eq!(first_notice(15, original), Some((10, 20)));
+            assert_eq!(first_notice(20, original), None);
+        });
+    }
+
+    #[test]
+    fn concurrent_entrants_wait_for_exactly_one_pending_flush() {
+        use std::{
+            sync::Barrier,
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let gate = Gate::new();
+        let flushing = Barrier::new(2);
+        let flushed = AtomicUsize::new(0);
+        assert!(gate.gather((1, 3)));
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let _active = gate.enter(|_, _| {
+                    flushing.wait();
+                    let start = Instant::now();
+                    while gate.state.load(Ordering::Acquire) != (PENDING | 2) {
+                        assert!(start.elapsed() < Duration::from_secs(5));
+                        thread::yield_now();
+                    }
+                    flushed.store(1, Ordering::Relaxed);
+                });
+            });
+            flushing.wait();
+            let _active = gate.enter(|_, _| panic!("the first entrant applies the queue"));
+            assert_eq!(flushed.load(Ordering::Relaxed), 1);
+        });
+        assert!(gate.gather((3, 4)));
     }
 
     #[test]
