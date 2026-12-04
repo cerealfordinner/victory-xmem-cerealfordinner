@@ -1,0 +1,14 @@
+#!/bin/bash
+# Thin launcher for the victory-tui TUI. Builds in release mode on first run
+# (or when the binary is missing), then runs it.
+set -euo pipefail
+
+root=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+bin="$root/target/release/victory-tui"
+
+if [ ! -x "$bin" ]; then
+  echo "building victory-tui (first run, this takes a minute)..."
+  cargo build --release -p victory-tui
+fi
+
+exec "$bin" "$@"
