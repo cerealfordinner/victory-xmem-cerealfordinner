@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, btree_map::Entry};
 use std::hash::Hash;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -117,11 +117,11 @@ impl AddressKey for (u64, u32, i32) {
     }
 }
 
-/// A shard contains a disjoint residue class of 1 MiB guest-address blocks.
-/// Point lookups still hash exactly once. An address range can only touch
-/// the shards named by its blocks, including when the slot numbers wrap.
+/// The first address band has direct 1 MiB partitions. Other bands are
+/// keyed by their full address so distant addresses cannot share a table.
 const BLOCK_SHIFT: u32 = 20;
 const SHARDS: usize = 256;
+const BAND_SHIFT: u32 = BLOCK_SHIFT + SHARDS.trailing_zeros();
 const MASK_WORDS: usize = SHARDS / u64::BITS as usize;
 
 fn shard_at(address: u64) -> usize {
@@ -173,6 +173,14 @@ struct Shard<K, V> {
 }
 
 impl<K: AddressKey, V> Shard<K, V> {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            first: 0,
+            last: 0,
+        }
+    }
+
     fn insert(&mut self, key: K, value: V) -> Option<V> {
         let address = key.address();
         let previous = self.map.insert(key, value);
@@ -216,20 +224,119 @@ pub(super) struct AddressMap<K, V>(Layout<K, V>);
 
 enum Layout<K, V> {
     Flat(HashMap<K, V>),
-    Sharded(Box<[Shard<K, V>; SHARDS]>),
+    Partitioned(Box<Partitions<K, V>>),
+}
+
+struct Partitions<K, V> {
+    home: Option<u64>,
+    direct: [Shard<K, V>; SHARDS],
+    overflow: BTreeMap<u64, Shard<K, V>>,
+}
+
+impl<K: AddressKey, V> Partitions<K, V> {
+    fn new() -> Self {
+        Self {
+            home: None,
+            direct: std::array::from_fn(|_| Shard::new()),
+            overflow: BTreeMap::new(),
+        }
+    }
+
+    fn is_home(&self, address: u64) -> bool {
+        self.home == Some(address >> BAND_SHIFT)
+    }
+
+    fn shard(&self, address: u64) -> Option<&Shard<K, V>> {
+        if self.is_home(address) {
+            Some(&self.direct[shard_at(address)])
+        } else {
+            self.overflow.get(&(address >> BAND_SHIFT))
+        }
+    }
+
+    fn shard_mut(&mut self, address: u64) -> Option<&mut Shard<K, V>> {
+        if self.is_home(address) {
+            Some(&mut self.direct[shard_at(address)])
+        } else {
+            self.overflow.get_mut(&(address >> BAND_SHIFT))
+        }
+    }
+
+    fn direct_overlaps(&self, spans: &Spans) -> bool {
+        self.home.is_some_and(|band| {
+            let lo = band << BAND_SHIFT;
+            spans.overlaps(lo, lo | ((1 << BAND_SHIFT) - 1))
+        })
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Shard<K, V>> {
+        self.direct.iter().chain(self.overflow.values())
+    }
+
+    fn keys_in(&self, (lo, hi): Span) -> Vec<K> {
+        let inside = |key: &K| lo <= key.address() && key.address() < hi;
+        if lo >> BLOCK_SHIFT == (hi - 1) >> BLOCK_SHIFT {
+            return self
+                .shard(lo)
+                .filter(|shard| lo <= shard.last && shard.first < hi)
+                .into_iter()
+                .flat_map(|shard| shard.map.keys().copied().filter(inside))
+                .collect();
+        }
+        let mut keys = Vec::new();
+        let spans = Spans::One((lo, hi));
+        if self.direct_overlaps(&spans) {
+            for slot in shards_in(shard_mask(&spans)) {
+                keys.extend(self.direct[slot].map.keys().copied().filter(inside));
+            }
+        }
+        for (_, shard) in self
+            .overflow
+            .range((lo >> BAND_SHIFT)..=((hi - 1) >> BAND_SHIFT))
+        {
+            keys.extend(shard.map.keys().copied().filter(inside));
+        }
+        keys
+    }
+
+    fn invalidate(&mut self, spans: &Spans, mut removed: impl FnMut(u64, &V, Span)) -> usize {
+        let mut count = 0;
+        if self.direct_overlaps(spans) {
+            for slot in shards_in(shard_mask(spans)) {
+                count += self.direct[slot].invalidate(spans, &mut removed);
+            }
+        }
+        if !self.overflow.is_empty() {
+            let mut last = None;
+            let mut empty = Vec::new();
+            for &(lo, hi) in spans.as_slice() {
+                if lo >= hi {
+                    continue;
+                }
+                let first = (lo >> BAND_SHIFT).max(last.map_or(0, |band| band + 1));
+                let end = (hi - 1) >> BAND_SHIFT;
+                if first <= end {
+                    for (&band, shard) in self.overflow.range_mut(first..=end) {
+                        count += shard.invalidate(spans, &mut removed);
+                        if shard.map.is_empty() {
+                            empty.push(band);
+                        }
+                    }
+                    last = Some(end);
+                }
+            }
+            for band in empty {
+                self.overflow.remove(&band);
+            }
+        }
+        count
+    }
 }
 
 impl<K: AddressKey, V> AddressMap<K, V> {
     pub(super) fn new(indexed: bool) -> Self {
         Self(if indexed {
-            let shards: Box<[_]> = (0..SHARDS)
-                .map(|_| Shard {
-                    map: HashMap::new(),
-                    first: 0,
-                    last: 0,
-                })
-                .collect();
-            Layout::Sharded(shards.try_into().unwrap_or_else(|_| unreachable!()))
+            Layout::Partitioned(Box::new(Partitions::new()))
         } else {
             Layout::Flat(HashMap::new())
         })
@@ -238,29 +345,53 @@ impl<K: AddressKey, V> AddressMap<K, V> {
     pub(super) fn get(&self, key: &K) -> Option<&V> {
         match &self.0 {
             Layout::Flat(map) => map.get(key),
-            Layout::Sharded(shards) => shards[shard_at(key.address())].map.get(key),
+            Layout::Partitioned(parts) => parts.shard(key.address())?.map.get(key),
         }
     }
 
     pub(super) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        self.table_mut(key).get_mut(key)
+        match &mut self.0 {
+            Layout::Flat(map) => map.get_mut(key),
+            Layout::Partitioned(parts) => parts.shard_mut(key.address())?.map.get_mut(key),
+        }
     }
 
     pub(super) fn insert(&mut self, key: K, value: V) -> Option<V> {
         match &mut self.0 {
             Layout::Flat(map) => map.insert(key, value),
-            Layout::Sharded(shards) => shards[shard_at(key.address())].insert(key, value),
+            Layout::Partitioned(parts) => {
+                let address = key.address();
+                let band = address >> BAND_SHIFT;
+                if *parts.home.get_or_insert(band) == band {
+                    parts.direct[shard_at(address)].insert(key, value)
+                } else {
+                    parts
+                        .overflow
+                        .entry(band)
+                        .or_insert_with(Shard::new)
+                        .insert(key, value)
+                }
+            }
         }
     }
 
     pub(super) fn remove(&mut self, key: &K) -> Option<V> {
-        self.table_mut(key).remove(key)
-    }
-
-    fn table_mut(&mut self, key: &K) -> &mut HashMap<K, V> {
         match &mut self.0 {
-            Layout::Flat(map) => map,
-            Layout::Sharded(shards) => &mut shards[shard_at(key.address())].map,
+            Layout::Flat(map) => map.remove(key),
+            Layout::Partitioned(parts) if parts.is_home(key.address()) => {
+                parts.direct[shard_at(key.address())].map.remove(key)
+            }
+            Layout::Partitioned(parts) => {
+                let Entry::Occupied(mut entry) = parts.overflow.entry(key.address() >> BAND_SHIFT)
+                else {
+                    return None;
+                };
+                let old = entry.get_mut().map.remove(key);
+                if entry.get().map.is_empty() {
+                    entry.remove();
+                }
+                old
+            }
         }
     }
 
@@ -268,18 +399,21 @@ impl<K: AddressKey, V> AddressMap<K, V> {
     pub(super) fn len(&self) -> usize {
         match &self.0 {
             Layout::Flat(map) => map.len(),
-            Layout::Sharded(shards) => shards.iter().map(|shard| shard.map.len()).sum(),
+            Layout::Partitioned(parts) => parts.iter().map(|shard| shard.map.len()).sum(),
         }
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
-        let (flat, shards) = match &self.0 {
-            Layout::Flat(map) => (Some(map), &[][..]),
-            Layout::Sharded(shards) => (None, &shards[..]),
+        let (flat, parts) = match &self.0 {
+            Layout::Flat(map) => (Some(map), None),
+            Layout::Partitioned(parts) => (None, Some(parts)),
         };
-        flat.into_iter()
-            .flatten()
-            .chain(shards.iter().flat_map(|shard| &shard.map))
+        flat.into_iter().flatten().chain(
+            parts
+                .into_iter()
+                .flat_map(|parts| parts.iter())
+                .flat_map(|shard| &shard.map),
+        )
     }
 
     pub(super) fn values(&self) -> impl Iterator<Item = &V> {
@@ -293,19 +427,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
         let inside = |key: &K| lo <= key.address() && key.address() < hi;
         match &self.0 {
             Layout::Flat(map) => map.keys().copied().filter(inside).collect(),
-            Layout::Sharded(shards) if lo >> BLOCK_SHIFT == (hi - 1) >> BLOCK_SHIFT => {
-                let shard = &shards[shard_at(lo)];
-                if lo <= shard.last && shard.first < hi {
-                    shard.map.keys().copied().filter(inside).collect()
-                } else {
-                    Vec::new()
-                }
-            }
-            Layout::Sharded(shards) => shards_in(shard_mask(&Spans::One((lo, hi))))
-                .map(|slot| &shards[slot])
-                .filter(|shard| lo <= shard.last && shard.first < hi)
-                .flat_map(|shard| shard.map.keys().copied().filter(inside))
-                .collect(),
+            Layout::Partitioned(parts) => parts.keys_in((lo, hi)),
         }
     }
 
@@ -316,9 +438,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
     ) -> usize {
         match &mut self.0 {
             Layout::Flat(map) => invalidate(map, spans, |key| key.address(), removed),
-            Layout::Sharded(shards) => shards_in(shard_mask(spans))
-                .map(|slot| shards[slot].invalidate(spans, &mut removed))
-                .sum(),
+            Layout::Partitioned(parts) => parts.invalidate(spans, &mut removed),
         }
     }
 }

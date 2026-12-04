@@ -135,7 +135,7 @@ mentioned in its header. Diagnostics settings are listed under
 | `VICTORY_HAPTICS_LOG=1` | Logs haptic levels |
 | `VICTORY_BENCH_MINUTES` | Benchmark length: 1 to 240, default 5 |
 | `VICTORY_HW_RT_FREED_GATHERED=1` | With hardware RT enabled, evicts freed addresses from the RT tables in batches during physical page-mapping copies. An intervening RT operation publishes pending frees first. Off by default. |
-| `VICTORY_HW_RT_FREED_INDEX=1` | With hardware RT enabled, maintains an ordered address index for range invalidations alongside the existing hash tables. Applies to single frees, batched frees, and structures overwritten by builds. Adds index maintenance for new and removed keys. Off by default. |
+| `VICTORY_HW_RT_FREED_INDEX=1` | With hardware RT enabled, partitions the RT hash tables by guest address. Range invalidation can drain fully covered partitions and skip unrelated addresses. Applies to single frees, batched frees, and structures overwritten by builds. Off by default. |
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile from its `conf.toml`. Off by default |
 | `LSFG_PROCESS=<entry>` | The equivalent for lsfg-vk 1.0 |
 | `VERBOSE=1` | Turns Wine, vkd3d-proton and DXVK log lines back on |
