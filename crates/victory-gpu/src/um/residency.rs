@@ -95,6 +95,90 @@ const QUICK_MS: u64 = 2_000;
 
 static PRESENT_US: AtomicU64 = AtomicU64::new(0);
 
+// What follows down to `Bucket` is for the log alone (`Paged::note`): nothing
+// that moves pages reads it.
+/// The bits of a page's note that say how it came to the card.
+#[allow(dead_code)]
+const ORIGIN: u8 = 3;
+/// The pool was opened on the card with the page in it.
+const OPENED: u8 = 0;
+/// It went up never touched by the processor at the title's address.
+const UNTOUCHED: u8 = 1;
+/// It went up after the processor's mapping was taken away and watched.
+const WATCHED: u8 = 2;
+/// It went back up in a pool the title maps write-combined.
+const COMBINED: u8 = 3;
+/// Something marked the page as read by the card ([`heat`]) since it came
+/// to the card.
+const HEATED_UP: u8 = 4;
+
+/// Pages that came to the card, by origin (`OPENED` to `COMBINED`).
+static UP_FROM: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Of them, those a touch of the processor's brought back down.
+static BACK_FROM: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Pages marked as read by the card in the last tick, and the ticks so far
+/// (their sum is `COUNTS[HEATED]`).
+static LAST_HEATED: AtomicU64 = AtomicU64::new(0);
+static TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// How a page that goes up now came to: `flags` are its flags before the
+/// move, `combined` whether the title maps its pool write-combined.
+fn origin_of(combined: bool, flags: u8) -> u8 {
+    if combined {
+        COMBINED
+    } else if flags & RETIRED != 0 {
+        WATCHED
+    } else {
+        UNTOUCHED
+    }
+}
+
+/// What is known of the card's reads of a page on the card.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Bucket {
+    /// Marked as read by the card since it came to the card.
+    Heated = 0,
+    /// Never marked, but the card was pointed at one of its addresses
+    /// (`lazy::want`), or it is shown at more addresses than are kept
+    /// (`CROWDED`) and so may have been.
+    Pointed = 1,
+    /// Shown at a title address, never marked and never pointed at.
+    Neither = 2,
+    /// Shown at no title address.
+    Nowhere = 3,
+}
+
+/// The bucket of a page with `flags` and `note`; `mapped`: it is shown at a
+/// title address, `wanted`: the card was pointed at one of them. `None` for
+/// a page in the PC's memory.
+fn bucket(flags: u8, note: u8, mapped: bool, wanted: bool) -> Option<Bucket> {
+    if flags & ON_CARD == 0 {
+        None
+    } else if note & HEATED_UP != 0 {
+        Some(Bucket::Heated)
+    } else if wanted || flags & CROWDED != 0 {
+        Some(Bucket::Pointed)
+    } else if mapped {
+        Some(Bucket::Neither)
+    } else {
+        Some(Bucket::Nowhere)
+    }
+}
+
+fn bucket_of(paged: &Paged, index: usize) -> Option<Bucket> {
+    let (mut mapped, mut wanted) = (false, false);
+    for view in paged.views_of(index) {
+        mapped = true;
+        wanted |= lazy::wanted_at(view);
+    }
+    bucket(
+        paged.flags[index].load(Ordering::Relaxed),
+        paged.note[index].load(Ordering::Relaxed),
+        mapped,
+        wanted,
+    )
+}
+
 pub(crate) fn adaptive() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_PAGE_ADAPTIVE"))
@@ -215,6 +299,8 @@ struct Paged {
     quiet: Box<[AtomicU8]>,
     promoted: Box<[AtomicU64]>,
     views: Box<[AtomicU32]>,
+    /// For the log alone: `ORIGIN` and `HEATED_UP`.
+    note: Box<[AtomicU8]>,
 }
 
 impl Paged {
@@ -305,7 +391,11 @@ pub(super) fn opened(id: usize, window: usize, bytes: u64, card: bool, combined:
         quiet: bytes_of(pages),
         promoted: (0..pages).map(|_| AtomicU64::new(0)).collect(),
         views: (0..pages * VIEWS).map(|_| AtomicU32::new(0)).collect(),
+        note: bytes_of(pages),
     });
+    if card {
+        UP_FROM[OPENED as usize].fetch_add(pages as u64, Ordering::Relaxed);
+    }
     let mut pools = POOLS.write().unwrap_or_else(|e| e.into_inner());
     if pools.len() <= id {
         pools.resize(id + 1, None);
@@ -707,8 +797,13 @@ fn tick(
         paged.age[index].store(0, Ordering::Relaxed);
         let h = paged.hits[index].load(Ordering::Relaxed);
         paged.hits[index].store(h.saturating_add(1), Ordering::Relaxed);
+        if paged.note[index].load(Ordering::Relaxed) & HEATED_UP == 0 {
+            paged.note[index].fetch_or(HEATED_UP, Ordering::Relaxed);
+        }
     }
     count(HEATED, heated);
+    LAST_HEATED.store(heated, Ordering::Relaxed);
+    TICKS.fetch_add(1, Ordering::Relaxed);
     let Some(um) = get() else {
         return;
     };
@@ -1087,6 +1182,12 @@ fn tick(
             for index in first..first + n {
                 if card {
                     paged.promoted[index].store(pass_ms, Ordering::Relaxed);
+                    let origin = origin_of(
+                        paged.combined.load(Ordering::Relaxed),
+                        paged.flags[index].load(Ordering::Relaxed),
+                    );
+                    paged.note[index].store(origin, Ordering::Relaxed);
+                    UP_FROM[origin as usize].fetch_add(1, Ordering::Relaxed);
                 } else {
                     returned(
                         &paged.promoted[index],
@@ -1349,6 +1450,37 @@ mod tests {
         assert_eq!(cold_yield_pages(Some(78), total, 88 * gib, 0, None), 0);
         assert_eq!(cold_yield_pages(Some(78), 0, 88 * gib, 0, plenty_gtt), 0);
     }
+
+    #[test]
+    fn a_page_on_the_card_falls_in_one_bucket() {
+        // In the PC's memory: in none, whatever else is known of it.
+        assert_eq!(bucket(0, HEATED_UP, true, true), None);
+        assert_eq!(bucket(TOUCHED | CROWDED, 0, true, true), None);
+        // A mark of the card's reads wins over all the rest.
+        assert_eq!(bucket(ON_CARD, HEATED_UP | WATCHED, false, false), Some(Bucket::Heated));
+        assert_eq!(bucket(ON_CARD | CROWDED, HEATED_UP, true, true), Some(Bucket::Heated));
+        // The origin alone is no mark.
+        assert_eq!(bucket(ON_CARD, COMBINED, true, false), Some(Bucket::Neither));
+        assert_eq!(bucket(ON_CARD, 0, true, true), Some(Bucket::Pointed));
+        // More addresses than are kept: one of the others may be wanted.
+        assert_eq!(bucket(ON_CARD | CROWDED, 0, true, false), Some(Bucket::Pointed));
+        assert_eq!(bucket(ON_CARD | TOUCHED, 0, true, false), Some(Bucket::Neither));
+        assert_eq!(bucket(ON_CARD, 0, false, false), Some(Bucket::Nowhere));
+    }
+
+    #[test]
+    fn a_page_going_up_is_told_by_its_pool_and_its_watch() {
+        assert_eq!(origin_of(false, 0), UNTOUCHED);
+        assert_eq!(origin_of(false, CROWDED | STRIKES), UNTOUCHED);
+        assert_eq!(origin_of(false, RETIRED), WATCHED);
+        assert_eq!(origin_of(false, RETIRED | 0x10), WATCHED);
+        assert_eq!(origin_of(true, RETIRED), COMBINED);
+        assert_eq!(origin_of(true, 0), COMBINED);
+        // The note keeps the origin apart from the mark of the card's reads.
+        for origin in [OPENED, UNTOUCHED, WATCHED, COMBINED] {
+            assert_eq!((origin | HEATED_UP) & ORIGIN, origin);
+        }
+    }
 }
 
 fn seen_by_card(paged: &Paged, index: usize) -> bool {
@@ -1447,6 +1579,9 @@ pub(super) fn line() -> Option<String> {
         return None;
     }
     let n: Vec<u64> = COUNTS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let up = UP_FROM.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let back = BACK_FROM.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let ticks = TICKS.load(Ordering::Relaxed);
     let pools = POOLS.read().unwrap_or_else(|e| e.into_inner());
     let mut text = String::new();
     let (mut pages, mut card) = (0usize, 0usize);
@@ -1517,23 +1652,83 @@ pub(super) fn line() -> Option<String> {
         ""
     };
     Some(format!(
-        "page residency{only}: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up ({} of them seen by the card, never touched by the CPU), {} down cold, {} down for room, {} down when the processor touched them ({} within two seconds of promotion), {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {:.1} s moving; last pass {} us; {} pages wait for room; {} strikes decayed; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
-        card * K64 >> 20,
-        pages * K64 >> 20,
-        get().and_then(|um| um.vram).map_or(0, |v| v.1 >> 20),
-        n[FREE_MB],
-        n[UP] + n[UP_SEEN],
-        n[UP_SEEN],
-        n[DOWN_COLD],
-        n[DOWN_ROOM],
-        n[DOWN_TOUCHED],
-        n[QUICK_RETURN],
-        n[RETIRINGS],
-        n[STRUCK],
-        n[NOT_PLACED],
-        n[MOVE_MICROS] as f64 / 1e6,
-        n[PASS_MICROS],
-        n[HELD_BACK],
-        n[DECAYED],
+        "page residency{only}: {card} MB of {pages} MB of paged title memory on the card, card room for the title {vram} MB, {free} MB of the card free; since the start {up_sum} pages moved up ({up_seen} of them seen by the card, never touched by the CPU), {down_cold} down cold, {down_room} down for room, {down_touched} down when the processor touched them ({quick_return} within two seconds of promotion), {retired} taken from the processor to watch, {held} touched while watched or up, {not_placed} not moved by the driver, {move_us:.1} s moving; of the pages that came to the card {bd_opened} were in pools opened there, {bd_untouched} went up never touched by the processor, {bd_watched} after the processor's mapping was taken and watched and {bd_combined} back up in write-combined pools, and a touch of the processor's or a read of ours brought down {bd_down1}, {bd_down2}, {bd_down3} and {bd_down4}; the card's reads marked {last_heat} pages in the last tick, {heat_rate:.0} a tick over {ticks} ticks ({busy} of them busy); last pass {pass_us} us; {held_back} pages wait for room; {decayed} strikes decayed",
+        card = card * K64 >> 20,
+        pages = pages * K64 >> 20,
+        vram = get().and_then(|um| um.vram).map_or(0, |v| v.1 >> 20),
+        free = n[FREE_MB],
+        up_sum = n[UP] + n[UP_SEEN],
+        up_seen = n[UP_SEEN],
+        down_cold = n[DOWN_COLD],
+        down_room = n[DOWN_ROOM],
+        down_touched = n[DOWN_TOUCHED],
+        quick_return = n[QUICK_RETURN],
+        retired = n[RETIRINGS],
+        held = n[STRUCK],
+        not_placed = n[NOT_PLACED],
+        move_us = n[MOVE_MICROS] as f64 / 1e6,
+        bd_opened = up[OPENED as usize],
+        bd_untouched = up[UNTOUCHED as usize],
+        bd_watched = up[WATCHED as usize],
+        bd_combined = up[COMBINED as usize],
+        bd_down1 = back[OPENED as usize],
+        bd_down2 = back[UNTOUCHED as usize],
+        bd_down3 = back[WATCHED as usize],
+        bd_down4 = back[COMBINED as usize],
+        last_heat = LAST_HEATED.load(Ordering::Relaxed),
+        heat_rate = n[HEATED] as f64 / ticks.max(1) as f64,
+        ticks = ticks,
+        busy = BUSY_TICKS.load(Ordering::Relaxed),
+        pass_us = n[PASS_MICROS],
+        held_back = n[HELD_BACK],
+        decayed = n[DECAYED],
+        only = only,
+    ))
+
+}
+pub(super) fn reads_line() -> Option<String> {
+    use std::fmt::Write;
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let pools = POOLS.read().unwrap_or_else(|e| e.into_inner());
+    let mut text = String::new();
+    let mut all = [0usize; 4];
+    for (id, paged) in pools.iter().enumerate() {
+        let Some(paged) = paged else {
+            continue;
+        };
+        let mut n = [0usize; 4];
+        for index in 0..paged.pages() {
+            if let Some(bucket) = bucket_of(paged, index) {
+                n[bucket as usize] += 1;
+            }
+        }
+        for (sum, n) in all.iter_mut().zip(n) {
+            *sum += n;
+        }
+        if paged.pages() >= 64 {
+            let _ = write!(
+                text,
+                " {id}{}:{}/{}/{}/{}",
+                if paged.combined.load(Ordering::Relaxed) {
+                    "w"
+                } else {
+                    ""
+                },
+                n[0] * K64 >> 20,
+                n[1] * K64 >> 20,
+                n[2] * K64 >> 20,
+                n[3] * K64 >> 20,
+            );
+        }
+    }
+    Some(format!(
+        "page residency, the card's reads of the pages on the card: {} MB marked as read since they came there, {} MB never marked but pointed at by address, {} MB shown at a title address and neither, {} MB shown at no title address; pools (the same four, MB):{text}",
+        all[0] * K64 >> 20,
+        all[1] * K64 >> 20,
+        all[2] * K64 >> 20,
+        all[3] * K64 >> 20,
     ))
 }
+
