@@ -338,6 +338,15 @@ static POOLS: RwLock<Vec<Option<Arc<Paged>>>> = RwLock::new(Vec::new());
 static HEAT: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 static FORWARD: [AtomicU32; PAGES] = [const { AtomicU32::new(0) }; PAGES];
 static COUNTS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+
+/// Hot pages the last pass left in RAM for want of room, and the card's
+/// free memory at the last tick, in bytes.
+pub(crate) fn held_back_and_free() -> (u64, u64) {
+    (
+        COUNTS[HELD_BACK].load(Ordering::Relaxed),
+        COUNTS[FREE_MB].load(Ordering::Relaxed) << 20,
+    )
+}
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SAMPLING: AtomicBool = AtomicBool::new(false);
 static SEEN: [AtomicU64; 1 << 13] = [const { AtomicU64::new(0) }; 1 << 13];
@@ -913,6 +922,8 @@ fn tick(
             .map(|m| (m[2], m[3]))
     });
     let texture_pressed = cold_yield_pages(yield_high, total, used, 0, gtt) != 0;
+    crate::vram::ROOM_NOW.store(room, Ordering::Relaxed);
+    crate::vram::PRESSED.store(pressed, Ordering::Relaxed);
     let pass = ticks.is_multiple_of(wave());
     static EXCHANGE: OnceLock<bool> = OnceLock::new();
     let probe = pass && moves()
