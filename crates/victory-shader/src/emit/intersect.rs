@@ -534,8 +534,8 @@ impl<'a> Lower<'a> {
     }
 
     /// The node test by the card's own instruction, over title memory where
-    /// the card holds it ([`super::shader::USER_MEMORY_CARD`]): folds the node
-    /// number into the biased pointer base, with a zero-based, full-range
+    /// the card holds it ([`super::shader::USER_MEMORY_CARD`]): reconstructs
+    /// the canonical 64-bit GPU VA for the node and passes a zero-based full-range
     /// BVH descriptor (matching RADV). A node outside what the card holds, or
     /// past what the title's descriptor spans (`last`), is given a pointer of
     /// kind 7, which returns no child.
@@ -552,8 +552,6 @@ impl<'a> Lower<'a> {
         let on_card = card_contains(&mut self.s, c, [card[2], card[3]], number, end);
         let spanned = self.s.m.cmp(c, pred::IULE, end, last);
         let there = self.s.m.bin(c, Bin::And, on_card, spanned);
-        let triangle_limit = self.s.m.i32(4);
-        let triangle = self.s.m.cmp(c, pred::IULT, kind, triangle_limit);
         let pointer = card_pointer(&mut self.s, c, [card[0], card[1]], number, kind);
         let nowhere = self.s.m.int_const(i64t, -1);
         let pointer = self.s.m.select(c, there, pointer, nowhere);
