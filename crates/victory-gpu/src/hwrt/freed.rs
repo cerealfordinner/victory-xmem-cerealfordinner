@@ -236,7 +236,86 @@ struct Partitions<K, V> {
     home: u64,
     direct: [Shard<K, V>; SHARDS],
     next: Shard<K, V>,
-    overflow: HashMap<u64, Shard<K, V>>,
+    overflow: Overflow<K, V>,
+}
+
+enum Overflow<K, V> {
+    Learning(Shard<K, V>),
+    Flat(Shard<K, V>),
+    Bands(HashMap<u64, Shard<K, V>>),
+}
+
+impl<K: AddressKey, V> Overflow<K, V> {
+    fn new() -> Self {
+        Self::Learning(Shard::new())
+    }
+
+    fn shard(&self, address: u64) -> Option<&Shard<K, V>> {
+        match self {
+            Self::Learning(shard) | Self::Flat(shard) => Some(shard),
+            Self::Bands(bands) => bands.get(&(address >> BAND_SHIFT)),
+        }
+    }
+
+    fn shard_mut(&mut self, address: u64) -> Option<&mut Shard<K, V>> {
+        match self {
+            Self::Learning(shard) | Self::Flat(shard) => Some(shard),
+            Self::Bands(bands) => bands.get_mut(&(address >> BAND_SHIFT)),
+        }
+    }
+
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        let band = key.address() >> BAND_SHIFT;
+        match self {
+            Self::Flat(shard) => shard.insert(key, value),
+            Self::Bands(bands) => bands
+                .entry(band)
+                .or_insert_with(Shard::new)
+                .insert(key, value),
+            Self::Learning(shard) => {
+                let dispersed = shard
+                    .map
+                    .keys()
+                    .next()
+                    .is_some_and(|first| first.address() >> BAND_SHIFT != band);
+                let old = shard.insert(key, value);
+                if dispersed {
+                    *self = Self::Flat(std::mem::replace(shard, Shard::new()));
+                } else if shard.map.len() >= LEARN_KEYS {
+                    *self = Self::Bands(HashMap::from([(
+                        band,
+                        std::mem::replace(shard, Shard::new()),
+                    )]));
+                }
+                old
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        match self {
+            Self::Learning(shard) | Self::Flat(shard) => shard.map.remove(key),
+            Self::Bands(bands) => {
+                let Entry::Occupied(mut entry) = bands.entry(key.address() >> BAND_SHIFT) else {
+                    return None;
+                };
+                let old = entry.get_mut().map.remove(key);
+                if entry.get().map.is_empty() {
+                    entry.remove();
+                }
+                old
+            }
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Shard<K, V>> {
+        let (flat, bands) = match self {
+            Self::Learning(shard) | Self::Flat(shard) => (Some(shard), None),
+            Self::Bands(bands) => (None, Some(bands)),
+        };
+        flat.into_iter()
+            .chain(bands.into_iter().flat_map(HashMap::values))
+    }
 }
 
 impl<K: AddressKey, V> Partitions<K, V> {
@@ -245,7 +324,7 @@ impl<K: AddressKey, V> Partitions<K, V> {
             home,
             direct: std::array::from_fn(|_| Shard::new()),
             next: Shard::new(),
-            overflow: HashMap::new(),
+            overflow: Overflow::new(),
         }
     }
 
@@ -258,7 +337,7 @@ impl<K: AddressKey, V> Partitions<K, V> {
         match band {
             band if band == self.home => Some(&self.direct[shard_at(address)]),
             band if band == self.home + 1 => Some(&self.next),
-            band => self.overflow.get(&band),
+            _ => self.overflow.shard(address),
         }
     }
 
@@ -267,7 +346,7 @@ impl<K: AddressKey, V> Partitions<K, V> {
         match band {
             band if band == self.home => Some(&mut self.direct[shard_at(address)]),
             band if band == self.home + 1 => Some(&mut self.next),
-            band => self.overflow.get_mut(&band),
+            _ => self.overflow.shard_mut(address),
         }
     }
 
@@ -282,11 +361,7 @@ impl<K: AddressKey, V> Partitions<K, V> {
                 }
                 self.next.insert(key, value)
             }
-            band => self
-                .overflow
-                .entry(band)
-                .or_insert_with(Shard::new)
-                .insert(key, value),
+            _ => self.overflow.insert(key, value),
         }
     }
 
@@ -299,7 +374,7 @@ impl<K: AddressKey, V> Partitions<K, V> {
         self.direct
             .iter()
             .chain(std::iter::once(&self.next))
-            .chain(self.overflow.values())
+            .chain(self.overflow.iter())
     }
 
     fn keys_in(&self, (lo, hi): Span) -> Vec<K> {
@@ -322,17 +397,23 @@ impl<K: AddressKey, V> Partitions<K, V> {
         if lo <= self.next.last && self.next.first < hi {
             keys.extend(self.next.map.keys().copied().filter(inside));
         }
-        if !self.overflow.is_empty() {
-            let first = lo >> BAND_SHIFT;
-            let last = (hi - 1) >> BAND_SHIFT;
-            if last - first < self.overflow.len() as u64 {
+        let first = lo >> BAND_SHIFT;
+        let last = (hi - 1) >> BAND_SHIFT;
+        match &self.overflow {
+            Overflow::Learning(shard) | Overflow::Flat(shard) => {
+                if lo <= shard.last && shard.first < hi {
+                    keys.extend(shard.map.keys().copied().filter(inside));
+                }
+            }
+            Overflow::Bands(bands) if last - first < bands.len() as u64 => {
                 for band in first..=last {
-                    if let Some(shard) = self.overflow.get(&band) {
+                    if let Some(shard) = bands.get(&band) {
                         keys.extend(shard.map.keys().copied().filter(inside));
                     }
                 }
-            } else {
-                for (&band, shard) in &self.overflow {
+            }
+            Overflow::Bands(bands) => {
+                for (&band, shard) in bands {
                     if first <= band && band <= last {
                         keys.extend(shard.map.keys().copied().filter(inside));
                     }
@@ -350,7 +431,13 @@ impl<K: AddressKey, V> Partitions<K, V> {
             }
         }
         count += self.next.invalidate(spans, &mut removed);
-        if self.overflow.is_empty() {
+        let bands_by_address = match &mut self.overflow {
+            Overflow::Learning(shard) | Overflow::Flat(shard) => {
+                return count + shard.invalidate(spans, &mut removed);
+            }
+            Overflow::Bands(bands) => bands,
+        };
+        if bands_by_address.is_empty() {
             return count;
         }
         // A sparse free probes its band directly. For a wide free the
@@ -361,8 +448,8 @@ impl<K: AddressKey, V> Partitions<K, V> {
             .filter(|&&(lo, hi)| lo < hi)
             .map(|&(lo, hi)| ((hi - 1) >> BAND_SHIFT) - (lo >> BAND_SHIFT) + 1)
             .sum::<u64>();
-        if bands >= self.overflow.len() as u64 {
-            self.overflow.retain(|_, shard| {
+        if bands >= bands_by_address.len() as u64 {
+            bands_by_address.retain(|_, shard| {
                 count += shard.invalidate(spans, &mut removed);
                 !shard.map.is_empty()
             });
@@ -375,7 +462,7 @@ impl<K: AddressKey, V> Partitions<K, V> {
                 let first = (lo >> BAND_SHIFT).max(next);
                 let last = (hi - 1) >> BAND_SHIFT;
                 for band in first..=last {
-                    if let Entry::Occupied(mut entry) = self.overflow.entry(band) {
+                    if let Entry::Occupied(mut entry) = bands_by_address.entry(band) {
                         count += entry.get_mut().invalidate(spans, &mut removed);
                         if entry.get().map.is_empty() {
                             entry.remove();
@@ -446,17 +533,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
             Layout::Partitioned(parts) if key.address() >> BAND_SHIFT == parts.home + 1 => {
                 parts.next.map.remove(key)
             }
-            Layout::Partitioned(parts) => {
-                let Entry::Occupied(mut entry) = parts.overflow.entry(key.address() >> BAND_SHIFT)
-                else {
-                    return None;
-                };
-                let old = entry.get_mut().map.remove(key);
-                if entry.get().map.is_empty() {
-                    entry.remove();
-                }
-                old
-            }
+            Layout::Partitioned(parts) => parts.overflow.remove(key),
         }
     }
 
@@ -935,5 +1012,30 @@ mod tests {
             assert_eq!(clustered.get(&(n * 256)), Some(&n));
             assert_eq!(scattered.get(&(n << BAND_SHIFT)), Some(&n));
         }
+    }
+
+    #[test]
+    fn dispersed_overflow_stays_flat_after_home_promotion() {
+        let mut map = AddressMap::new(true);
+        for key in 0..LEARN_KEYS as u64 {
+            map.insert(key, key);
+        }
+        for band in 2..16 {
+            let key = band << BAND_SHIFT;
+            map.insert(key, key);
+        }
+        let Layout::Partitioned(parts) = &map.0 else {
+            panic!("expected direct home partitions");
+        };
+        assert!(matches!(parts.overflow, Overflow::Flat(_)));
+        assert_eq!(
+            map.invalidate(
+                &Spans::One((3 << BAND_SHIFT, 9 << BAND_SHIFT)),
+                |_, _, _| {}
+            ),
+            6
+        );
+        assert_eq!(map.get(&(2 << BAND_SHIFT)), Some(&(2 << BAND_SHIFT)));
+        assert_eq!(map.get(&(9 << BAND_SHIFT)), Some(&(9 << BAND_SHIFT)));
     }
 }
