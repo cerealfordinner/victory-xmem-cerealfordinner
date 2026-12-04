@@ -544,6 +544,8 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map(|mb| (mb << 20).clamp(256 << 20, reached))
         .unwrap_or(default_bytes);
+    let experiment = victory_core::bench::running() && crate::switch::on("VICTORY_BENCH_TITLE_512");
+    let limit = if experiment { limit.min(512 << 20) } else { limit };
     tracing::info!(
         card_mb = limit >> 20,
         default_mb = default_bytes >> 20,
@@ -1927,9 +1929,6 @@ pub(crate) fn line() -> Option<String> {
         tracing::info!("{line}");
     }
     if let Some(line) = residency::line() {
-        tracing::info!("{line}");
-    }
-    if let Some(line) = residency::reads_line() {
         tracing::info!("{line}");
     }
     // (No lock of ours is held here; the census takes the textures' table
