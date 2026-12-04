@@ -1753,9 +1753,9 @@ index ea78270..5620b37 100644
        munmap(bo->cpu_map, bo->base.size);
  
 @@ -535,6 +1970,12 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
-   if (flags & RADEON_FLAG_VIRTUAL)
-      return radv_amdgpu_winsys_virtual_bo_create(_ws, size, alignment, flags, replay_address, out_bo);
-
+    if (flags & RADEON_FLAG_VIRTUAL)
+       return radv_amdgpu_winsys_virtual_bo_create(_ws, size, alignment, flags, replay_address, out_bo);
+ 
 +   if (!ws->info.has_dedicated_vram && (initial_domain & RADEON_DOMAIN_VRAM) &&
 +       (uint64_t)ws->info.vram_size_kb * 1024 < (1ull << 30) && !getenv("RADV_APU_CARVEOUT")) {
 +      initial_domain = (initial_domain & ~RADEON_DOMAIN_VRAM) | RADEON_DOMAIN_GTT;
@@ -1764,7 +1764,8 @@ index ea78270..5620b37 100644
 +
     /* Just be robust for callers that might use NULL-ness for determining if things should be freed.
      */
-    *out_bo = NULL.
+    *out_bo = NULL;
+@@ -815,6 +2256,11 @@ radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_
      */
     *out_bo = NULL;
  
